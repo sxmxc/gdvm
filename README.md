@@ -1,97 +1,117 @@
 # gdvm
 
-Run `gdvm` in a terminal to manage Godot editors and export templates. All management happens in the interactive interface. The separate `godot` launcher forwards arguments and exit codes to the selected editor.
+[![Release workflow](https://github.com/sxmxc/gdvm/actions/workflows/release.yml/badge.svg)](https://github.com/sxmxc/gdvm/actions/workflows/release.yml)
+[![Latest release](https://img.shields.io/github/v/release/sxmxc/gdvm?label=latest)](https://github.com/sxmxc/gdvm/releases/latest)
 
-## First launch
+**gdvm** is a terminal app for managing Godot editors and export templates. Install several versions side by side, pick a default, and pin projects that need a different version.
 
-1. Open `gdvm` in your project directory. Press **Tab** for Available Releases.
-2. Press **p** to include beta, RC and dev releases. Press **m** to cycle through All, Standard, and .NET (Mono). Press **/** to search by version, then **Enter** to apply. **Esc** clears the search and edition filters.
-3. Select a build with **↑/↓** and press **i** to install it. When installation finishes, press **t** for its export templates and **v** to verify the files.
-4. Press **g** to set the global default or **l** to write `.godot-version` in the directory shown at the top of the screen.
-5. After setting up the shim, run `godot --version` from your project to check which editor it uses.
+Run `gdvm` to manage your installations. Run `godot` to launch the editor for the directory you're in.
 
-## Controls
+![Installed tab showing Godot 4.4.1 active for the Harbor project and 4.5 set as the global default](docs/screenshots/installed.png)
 
-| Keys | Action |
-| --- | --- |
-| Tab, Shift+Tab or ←/→ | Cycle through Installed, Available Releases, and Settings |
-| p | Toggle pre-releases in Available Releases |
-| ↑/↓ or click | Select a build and inspect its paths and verification status |
-| m, /, Esc | Cycle edition, search by version, clear filters |
-| f | Reload the release list or retry a failed request |
-| Enter or i, t, v | Install the selected engine, install its templates, verify SHA-512 |
-| g, l | Set global default or local project pin |
-| r | Register a local executable with an ID and optional template directory |
-| d | Review and confirm removal |
-| a | Open recent activity and errors. Use ↑/↓ to browse and Esc to return |
-| c | Confirm removal of downloaded archives |
-| q | Quit when idle |
+## Install gdvm
 
-Use Tab to move between dialog fields and buttons, Enter to submit or activate the focused button, and Esc to cancel. Custom builds with IDs ending in `-mono` appear in the .NET filter. The activity panel shows download, checksum and extraction progress and retains the latest 60 entries for the session.
-
-## Settings
-
-Use ↑/↓ or click a field to edit. Enter or Esc leaves the field so shortcuts work again. Press **p** to change the default release channel, **s** to save, or **h** to repair the shim. The Settings tab shows whether the launcher is on PATH. Repair creates the launcher but leaves your PATH unchanged.
-
-Settings live in `~/.gdvm/config.toml`. Enter absolute directory paths, use `~/`, or clear a field to restore its default. The defaults are `~/.gdvm/versions`, `~/.gdvm/cache`, and the platform's Godot export template directory. Changing the versions directory switches the manager and shim to that library. No files move. Previously installed templates retain their recorded paths. Configure Godot separately if it needs to find a custom directory.
-
-The GitHub token field is masked on screen and stored as plain text in the configuration file. Set `GITHUB_TOKEN` instead to keep it out of the file. The environment variable takes priority.
-
-## Install and set up the shim
-
-From source, use `just install-local` with Rust and [just](https://just.systems) installed. This also runs `gdvm --setup-shim`. Alternatively, use the following installers once a [release](https://github.com/sxmxc/gdvm/releases) is published. Restart your shell after installation if needed.
+The commands below install the [latest release](https://github.com/sxmxc/gdvm/releases/latest). For a specific version, see [all releases](https://github.com/sxmxc/gdvm/releases). Each release includes its own install commands, binaries, and checksums.
 
 ### Linux and macOS
 
+Prebuilt binaries are available for x86-64 Linux and for Intel and Apple Silicon Macs.
+
 ```sh
 curl --proto '=https' --tlsv1.2 -LsSf https://github.com/sxmxc/gdvm/releases/latest/download/gdvm-installer.sh | sh
+```
+
+Set up the `godot` launcher and put it ahead of any other Godot installation on your `PATH`.
+
+```sh
 gdvm --setup-shim
 export PATH="$HOME/.gdvm/bin:$PATH"
 ```
 
-Add the export line to your shell profile. The launcher is a symlink to the installed `gdvm` binary.
+Add the `export` line to your shell startup file, such as `~/.zshrc` or `~/.bashrc`, so new terminals use the launcher too.
 
-### Windows PowerShell
+### Windows
+
+Run the installer in PowerShell on x86-64 Windows.
 
 ```powershell
-irm https://github.com/sxmxc/gdvm/releases/latest/download/gdvm-installer.ps1 | iex
+powershell -ExecutionPolicy Bypass -c "irm https://github.com/sxmxc/gdvm/releases/latest/download/gdvm-installer.ps1 | iex"
+```
+
+Set up the launcher for the current session.
+
+```powershell
 gdvm --setup-shim
 $env:Path = "$HOME\.gdvm\bin;$env:Path"
 ```
 
-Put `%USERPROFILE%\.gdvm\bin` ahead of other Godot installations on your user PATH. Run `gdvm --setup-shim` again after upgrading to refresh the Windows copy.
+For future sessions, put `%USERPROFILE%\.gdvm\bin` ahead of other Godot installations in your user `Path`. Run `gdvm --setup-shim` again after upgrading gdvm to refresh the Windows launcher.
 
-### How Godot is selected
+If your shell can't find `gdvm` immediately after installation, open a new terminal and retry the setup commands.
 
-The launcher searches for the nearest `.godot-version` starting in the current directory and walking up through its parents. Without a pin it reads `default` in `~/.gdvm/config.toml`. A missing pinned installation produces an error. Windows prefers the console executable when available.
+## Install an editor
 
-## Storage and verification
+1. Run `gdvm` and press **Tab** to open **Available Releases**.
+2. Press **m** to cycle through all builds, Standard, and .NET/Mono. For a C# project, choose .NET/Mono.
+3. Press **/**, type a version such as `4.5`, and press **Enter** to search. Select a build with **↑** or **↓** and press **i** to install it.
+4. Once the installation finishes, press **g** to make that editor your default. If you plan to export a game, press **t** to install the matching export templates.
 
-Downloads are hashed as they arrive. The published SHA-512 must match before extraction. Template files are hashed while decompressing. A cached archive is rechecked before reuse. Large archives can still take time, especially on slow disks.
+![Available Releases filtered to .NET/Mono, with 4.5.1 ready to install and 4.5 missing its export templates](docs/screenshots/available.png)
 
-- GitHub metadata is cached for one hour, with stale data available on request failure. Set `GITHUB_TOKEN` for authenticated API requests. The release list checks up to 100 releases per source, using `godotengine/godot` for stable builds and `godotengine/godot-builds` for previews.
-- Downloads in `~/.gdvm/cache/downloads` must match the release's `SHA512-SUMS.txt` before extraction. Offline verification checks cached archives and installed files against digests in `~/.gdvm/versions/<id>/manifest.json`. Clearing the download cache removes only Godot ZIP and TPZ files in its downloads folder. Verification always checks installed files and checks archives when present. Custom builds use a baseline recorded at registration.
-- Templates go under Godot's data directory in `export_templates`, for example `4.4.stable.mono`. Existing directories are protected. Custom paths are recorded for inspection and verification. Registration leaves Godot's own lookup configuration unchanged.
-- Removing a managed engine clears a matching global default. Custom files, templates, downloads and project pins are preserved.
+The **Build inspector** shows the full build ID and where its files go. In this example, the `-mono` suffix distinguishes the .NET build from the Standard build of the same release.
 
-## Develop
+Press **Esc** to clear the search and edition filters. Press **p** to include beta, release candidate, and development builds. If a request fails, **a** opens the activity log and **f** retries the release list after you close the log with **Esc**.
 
-Run `just dev` or `just run` to open the TUI from source. Use `just check` for formatting and Clippy, `just test` for tests, and `just` to see all recipes.
+## Pin a project to a Godot version
 
-Use cargo-dist 0.34.0 for `just dist-plan` and `dist generate --check`. The generated workflow builds tagged releases for x86-64 Linux and Windows and Intel and Apple Silicon macOS.
+Suppose you use Godot 4.5 for new games, but your Harbor project still needs 4.4.1. Leave 4.5 as your global default and open gdvm from Harbor's root directory.
 
-## Versioning and releases
+```sh
+cd ~/games/harbor
+gdvm
+```
 
-The operator recipes require Python 3.11+ and Git. Run `just version` to print the package version from `Cargo.toml`.
+On **Installed**, select `4.4.1-stable` and press **l** (lowercase L). gdvm writes the build ID to `.godot-version` in the directory shown at the top of the screen. Press **q** to quit, then check the version and open the project.
 
-| Command | Example starting at 1.2.3 |
+```sh
+godot --version
+godot --path . --editor
+```
+
+The launcher looks for `.godot-version` in the current directory, then in each parent directory. The nearest file wins. If there's no pin, the launcher uses your global default. It passes arguments and exit codes through to Godot.
+
+Commit `.godot-version` to share the pin with your team. Each developer needs to install that build locally. If the pinned build is missing, the launcher stops with an error. Remove the file when the project can use the parent directory's pin or your global default again.
+
+## Manage installed builds
+
+| On the Installed tab | What happens |
 | --- | --- |
-| `just version bump patch` | 1.2.4 |
-| `just version bump minor` | 1.3.0 |
-| `just version bump major` | 2.0.0 |
+| **r** · Register | Give a local build an ID, enter the path to its executable, and optionally supply a template directory. Use an ID ending in `-mono` for .NET builds. |
+| **v** · Verify | Check installed files and any remaining download archives against the SHA-512 hashes recorded at installation or registration. This works offline. |
+| **c** · Clear cache | Review and confirm deletion of downloaded Godot ZIP and TPZ archives. Installed editors and templates stay in place. |
+| **d** · Remove | Confirm removal of a managed editor or unregister a custom build. Custom files, templates, downloads, and project pins stay in place. Removing the default also clears the global selection. |
 
-Each bump updates the package version in `Cargo.toml` and `Cargo.lock` and creates a local Conventional Commit such as `chore(release): v1.2.4`. Both files must be clean. Other staged changes stay staged. Bumping clears any pre-release suffix and build metadata.
+Before extracting an official download, gdvm checks it against the release's `SHA512-SUMS.txt`. It checks cached archives again before reuse. For custom builds, verification tells you whether the files have changed since registration.
 
-Run `just release` from a clean working tree. It runs `just check` and `just test`, tags the verified commit with the package version prefixed by `v`, and pushes only that tag to `origin`. This triggers the GitHub release workflow. Push your branch separately if needed.
+## Settings
 
-Use `just release 1.2.4` or `just release v1.2.4` to specify a tag without changing the package version. The cargo-dist workflow requires the tag version to match the committed package version. A mismatched override pushes the tag but will fail the release workflow.
+Press **Tab** until you reach **Settings**. Click a field or use **↑** and **↓** to edit it. Press **Enter** or **Esc** to leave the field, then **s** to save to `~/.gdvm/config.toml`.
+
+![Settings on Linux showing the editor, cache, and template directories and confirming the Godot launcher is on PATH](docs/screenshots/settings.png)
+
+- **Directories.** Enter an absolute path or a path starting with `~/`. Clear a field to restore its default. Changing the versions directory switches both gdvm and the launcher to that library. Existing files stay where they are.
+- **Export templates.** gdvm uses Godot's platform-specific `export_templates` directory by default. If you choose another location, configure Godot separately. Previously installed templates keep their recorded paths.
+- **GitHub access.** gdvm caches release lists for an hour and can use older data if a request fails. If you hit API rate limits, set `GITHUB_TOKEN` in your environment. It takes precedence over the masked token field, which saves the token in plain text.
+- **Launcher.** If `godot --version` reports an unexpected build, check the **Godot shim** status and the project pin. Press **h** to recreate the launcher. Repair leaves your `PATH` unchanged.
+
+## Development
+
+See the [development and release guide](docs/development.md) for building from source, running tests, and publishing a release.
+
+## Powered by
+
+[![Rust](https://img.shields.io/badge/Rust-24292f?logo=rust&logoColor=white)](https://www.rust-lang.org/)
+[![Ratatui](https://img.shields.io/badge/Ratatui-262626?logo=ratatui&logoColor=white)](https://ratatui.rs/)
+[![Crossterm](https://img.shields.io/badge/Crossterm-30556b)](https://crates.io/crates/crossterm)
+[![Tokio](https://img.shields.io/badge/Tokio-463b70)](https://tokio.rs/)
+[![cargo-dist](https://img.shields.io/badge/cargo--dist-365849)](https://opensource.axo.dev/cargo-dist/)
