@@ -20,3 +20,15 @@ install-local:
 
 dist-plan:
     dist plan
+
+# Print the package version or bump and commit major, minor, or patch
+[positional-arguments]
+version *args:
+    @python3 scripts/release.py version "$@"
+
+# Run checks and tests, then tag HEAD and push the release tag to origin
+[positional-arguments]
+release version="":
+    @python3 scripts/release.py release "$@"
+
+alias relase := release

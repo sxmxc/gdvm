@@ -79,3 +79,19 @@ Downloads are hashed as they arrive. The published SHA-512 must match before ext
 Run `just dev` or `just run` to open the TUI from source. Use `just check` for formatting and Clippy, `just test` for tests, and `just` to see all recipes.
 
 Use cargo-dist 0.34.0 for `just dist-plan` and `dist generate --check`. The generated workflow builds tagged releases for x86-64 Linux and Windows and Intel and Apple Silicon macOS.
+
+## Versioning and releases
+
+The operator recipes require Python 3.11+ and Git. Run `just version` to print the package version from `Cargo.toml`.
+
+| Command | Example starting at 1.2.3 |
+| --- | --- |
+| `just version bump patch` | 1.2.4 |
+| `just version bump minor` | 1.3.0 |
+| `just version bump major` | 2.0.0 |
+
+Each bump updates the package version in `Cargo.toml` and `Cargo.lock` and creates a local Conventional Commit such as `chore(release): v1.2.4`. Both files must be clean. Other staged changes stay staged. Bumping clears any pre-release suffix and build metadata.
+
+Run `just release` from a clean working tree. It runs `just check` and `just test`, tags the verified commit with the package version prefixed by `v`, and pushes only that tag to `origin`. This triggers the GitHub release workflow. Push your branch separately if needed.
+
+Use `just release 1.2.4` or `just release v1.2.4` to specify a tag without changing the package version. The cargo-dist workflow requires the tag version to match the committed package version. A mismatched override pushes the tag but will fail the release workflow.
