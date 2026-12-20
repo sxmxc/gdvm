@@ -30,3 +30,19 @@ lto = "thin"
 
 [package.metadata.dist]
 dist = true
+
+# Keep large template downloads fast under cargo run, too.
+[profile.dev.package.sha2]
+opt-level = 3
+
+[profile.dev.package.zlib-rs]
+opt-level = 3
+
+[profile.dev.package.flate2]
+opt-level = 3
+
+[profile.dev.package.crc32fast]
+opt-level = 3
+
+[profile.dev.package.zip]
+opt-level = 3

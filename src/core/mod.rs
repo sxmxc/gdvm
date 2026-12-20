@@ -59,11 +59,14 @@ impl Paths {
             normalize(id)
         };
         let file = self.versions().join(&id).join("manifest.json");
-        let build: Build = serde_json::from_slice(
+        let mut build: Build = serde_json::from_slice(
             &fs::read(&file)
                 .with_context(|| format!("No installation for {id} at {}", file.display()))?,
         )?;
         ensure!(build.id == id, "Manifest ID mismatch");
+        if !build.custom && build.template_receipt.is_none() {
+            build.templates = self.folder(&id);
+        }
         Ok(build)
     }
     pub fn list(&self) -> Result<Vec<Build>> {

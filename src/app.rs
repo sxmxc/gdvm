@@ -1,8 +1,9 @@
 mod job;
+pub mod settings;
 use job::{Job, Outcome};
 
 use crate::{
-    core::{Build, installer::Progress, paths::Paths},
+    core::{Build, github, installer::Progress, paths::Paths},
     ui,
 };
 use anyhow::Result;
@@ -26,6 +27,22 @@ use std::{
 use tachyonfx::{EffectManager, Motion, fx};
 use tokio::{sync::mpsc, task::JoinHandle};
 
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub enum Page {
+    Installed,
+    Available,
+    Settings,
+}
+impl Page {
+    fn next(self, forward: bool) -> Self {
+        match (self, forward) {
+            (Self::Installed, true) | (Self::Settings, false) => Self::Available,
+            (Self::Available, true) | (Self::Installed, false) => Self::Settings,
+            _ => Self::Installed,
+        }
+    }
+}
+
 #[derive(Default, Clone, Copy, PartialEq, Eq)]
 pub enum Flavor {
     #[default]
@@ -38,7 +55,7 @@ impl Flavor {
         match self {
             Self::All => "All",
             Self::Standard => "Standard",
-            Self::Mono => ".NET",
+            Self::Mono => ".NET/Mono",
         }
     }
     fn next(self) -> Self {
@@ -53,12 +70,16 @@ impl Flavor {
 #[derive(Copy, Clone, PartialEq)]
 pub enum Modal {
     Register,
+    Clear,
     Delete,
     Filter,
 }
 pub enum Msg {
     Focus(FocusState),
-    Tab(bool),
+    Tab(Page),
+    Action(char),
+    Setting(usize, InputState),
+    Previews(bool),
     Row(usize),
     Move(usize, usize),
     Scroll(usize),
@@ -70,7 +91,9 @@ pub struct App {
     pub paths: Paths,
     pub builds: Vec<Build>,
     pub releases: Vec<String>,
-    pub available: bool,
+    pub page: Page,
+    pub previews: bool,
+    pub form: settings::Form,
     pub row: usize,
     pub scroll: usize,
     pub filter: String,
@@ -95,10 +118,12 @@ pub struct App {
 impl App {
     pub fn new(paths: Paths) -> Self {
         let mut app = Self {
+            form: settings::Form::new(&paths),
+            previews: paths.settings.include_prereleases,
             paths,
             builds: vec![],
             releases: vec![],
-            available: false,
+            page: Page::Installed,
             row: 0,
             scroll: 0,
             filter: String::new(),
@@ -140,29 +165,25 @@ impl App {
         self.local = self.paths.local()?;
         self.cache = self
             .paths
-            .root
-            .join("cache")
-            .read_dir()
-            .into_iter()
-            .flatten()
-            .chain(self.paths.downloads().read_dir().into_iter().flatten())
-            .flatten()
-            .filter_map(|e| e.metadata().ok())
-            .filter(|m| m.is_file())
+            .archives()?
+            .iter()
+            .filter_map(|f| f.metadata().ok())
             .map(|m| m.len())
             .sum();
+        self.form.shim = self.paths.shim_status();
         self.row = self.row.min(self.ids().len().saturating_sub(1));
         self.scroll = self.scroll.min(self.row);
         Ok(())
     }
     pub fn ids(&self) -> Vec<&str> {
-        let mut ids: Vec<_> = if self.available {
+        let mut ids: Vec<_> = if self.page == Page::Available {
             self.releases.iter().map(String::as_str).collect()
         } else {
             self.builds.iter().map(|b| b.id.as_str()).collect()
         };
         ids.retain(|id| {
-            id.contains(&self.filter)
+            (self.page != Page::Available || self.previews || !github::preview(id))
+                && id.contains(&self.filter)
                 && match self.flavor {
                     Flavor::All => true,
                     Flavor::Standard => !id.ends_with("-mono"),
@@ -227,7 +248,10 @@ impl App {
             Err(e) => self.report(format!("{} · {e:#}", job.label()), true),
             Ok(outcome) => {
                 let message = match outcome {
-                    Outcome::Releases(ids) => {
+                    Outcome::Releases(ids, warning) => {
+                        if let Some(error) = warning {
+                            self.log(format!("ERROR  {error}"))
+                        }
                         self.releases = ids;
                         format!("{} release builds available", self.releases.len())
                     }
@@ -239,7 +263,7 @@ impl App {
                 self.report(message, false);
                 self.refresh();
                 if let Job::Register { id, .. } = job {
-                    self.available = false;
+                    self.page = Page::Installed;
                     self.clear_filters();
                     self.row = self.builds.iter().position(|b| b.id == id).unwrap_or(0);
                     self.scroll = self.row;
@@ -264,15 +288,34 @@ impl App {
         match msg {
             Msg::Focus(f) => self.focus = f,
             Msg::Tab(tab) => {
-                self.available = tab;
-                self.focus = FocusState::intent(["builds"]);
+                self.page = tab;
+                self.focus = if tab == Page::Settings {
+                    FocusState::intent(["channel"])
+                } else {
+                    FocusState::intent(["builds"])
+                };
+                if tab == Page::Settings {
+                    self.form.shim = self.paths.shim_status();
+                }
                 self.row = 0;
                 self.scroll = 0;
                 self.fade();
-                if tab && self.releases.is_empty() && self.progress.is_none() {
-                    return Some(Job::Releases);
+                if tab == Page::Available
+                    && self.progress.is_none()
+                    && (self.releases.is_empty()
+                        || (self.previews && !self.releases.iter().any(|id| github::preview(id))))
+                {
+                    return Some(Job::Releases(self.previews));
                 }
             }
+            Msg::Action(key) => {
+                if self.page != Page::Settings {
+                    self.focus = FocusState::intent(["builds"]);
+                }
+                return self.key(KeyCode::Char(key));
+            }
+            Msg::Setting(i, value) => self.form.fields[i] = value,
+            Msg::Previews(value) => self.form.previews = value,
             Msg::Row(i) => self.row = i,
             Msg::Move(i, offset) => {
                 self.row = i;
@@ -293,6 +336,7 @@ impl App {
                 self.close();
                 let field = |i: usize| self.inputs[i].value().trim().to_owned();
                 match modal {
+                    Modal::Clear => return Some(Job::Clear),
                     Modal::Delete => {
                         return Some(Job::Remove(self.selected()?.into()));
                     }
@@ -315,8 +359,54 @@ impl App {
     }
     fn key(&mut self, key: KeyCode) -> Option<Job> {
         match key {
-            KeyCode::Left | KeyCode::Right | KeyCode::Tab => {
-                return self.update(Msg::Tab(!self.available));
+            KeyCode::Left | KeyCode::Right | KeyCode::Tab | KeyCode::BackTab => {
+                return self.update(Msg::Tab(
+                    self.page.next(matches!(key, KeyCode::Right | KeyCode::Tab)),
+                ));
+            }
+            KeyCode::Char('c') if self.progress.is_none() => {
+                self.open(Modal::Clear);
+                return None;
+            }
+            KeyCode::Char('a') => {
+                self.toasts = Default::default();
+                self.log_offset = Some(0);
+                return None;
+            }
+            _ if self.page == Page::Settings => {
+                match key {
+                    KeyCode::Char('s') if self.progress.is_none() => {
+                        match self.form.save(&mut self.paths) {
+                            Ok(()) => {
+                                self.previews = self.form.previews;
+                                self.form = settings::Form::new(&self.paths);
+                                self.releases.clear();
+                                self.checks.clear();
+                                self.report("Settings saved".into(), false);
+                                self.refresh();
+                                self.fade();
+                            }
+                            Err(e) => self.report(format!("Save settings · {e:#}"), true),
+                        }
+                    }
+                    KeyCode::Char('h') if self.progress.is_none() => return Some(Job::Repair),
+                    KeyCode::Char('p') => self.form.previews = !self.form.previews,
+                    _ => {}
+                }
+                return None;
+            }
+            KeyCode::Char('p') if self.page == Page::Available => {
+                self.previews = !self.previews;
+                self.row = 0;
+                self.scroll = 0;
+                self.fade();
+                if self.previews
+                    && self.progress.is_none()
+                    && !self.releases.iter().any(|id| github::preview(id))
+                {
+                    return Some(Job::Releases(true));
+                }
+                return None;
             }
             KeyCode::Char('/') => {
                 self.open(Modal::Filter);
@@ -324,11 +414,6 @@ impl App {
             }
             KeyCode::Esc => {
                 self.clear_filters();
-                return None;
-            }
-            KeyCode::Char('a') => {
-                self.toasts = Default::default();
-                self.log_offset = Some(0);
                 return None;
             }
             KeyCode::Char('m') => {
@@ -343,8 +428,8 @@ impl App {
         if self.progress.is_some() {
             return None;
         }
-        if key == KeyCode::Char('f') && self.available {
-            return Some(Job::Releases);
+        if key == KeyCode::Char('f') && self.page == Page::Available {
+            return Some(Job::Releases(self.previews));
         }
         if key == KeyCode::Char('r') {
             self.open(Modal::Register);
@@ -354,9 +439,9 @@ impl App {
         let build = self.builds.iter().find(|b| b.id == id);
         let installed = build.is_some();
         match key {
-            KeyCode::Char('i') if !installed => Some(Job::Engine(id)),
+            KeyCode::Char('i') | KeyCode::Enter if !installed => Some(Job::Engine(id)),
             KeyCode::Char('t') if build.is_some_and(|b| !b.custom) => Some(Job::Templates(id)),
-            KeyCode::Char('u' | 'l') if installed => Some(Job::Select {
+            KeyCode::Char('g' | 'u' | 'l') if installed => Some(Job::Select {
                 id,
                 local: key == KeyCode::Char('l'),
             }),
@@ -388,7 +473,7 @@ impl Drop for Guard {
 }
 #[tokio::main]
 pub async fn start(paths: Paths) -> Result<()> {
-    let mut app = App::new(paths.clone());
+    let mut app = App::new(paths);
     let previous = std::panic::take_hook();
     std::panic::set_hook(Box::new(move |info| {
         restore();
@@ -428,7 +513,22 @@ pub async fn start(paths: Paths) -> Result<()> {
             let (job, handle) = task.take().unwrap();
             let result = handle.await.unwrap_or_else(|e| Err(e.into()));
             while rx.try_recv().is_ok() {}
+            let fetched = match &job {
+                Job::Releases(pre) => Some(*pre),
+                _ => None,
+            };
             app.finish(job, result);
+            // A tab change or a channel toggle may have arrived while this job ran.
+            let needs_list = fetched.is_none() && app.releases.is_empty();
+            let needs_previews = app.previews
+                && fetched != Some(true)
+                && !app.releases.iter().any(|id| github::preview(id));
+            if app.page == Page::Available && (needs_list || needs_previews) {
+                let next = Job::Releases(app.previews);
+                app.begin(&next);
+                let handle = tokio::spawn(next.clone().run(app.paths.clone(), tx.clone()));
+                task = Some((next, handle));
+            }
             fading = false;
         }
         if spin.elapsed() >= Duration::from_millis(90) {
@@ -487,15 +587,43 @@ pub async fn start(paths: Paths) -> Result<()> {
             && k.kind != KeyEventKind::Release
             && app.modal.is_none()
         {
-            if k.code == KeyCode::Char('q') && task.is_none() {
+            if app.page == Page::Settings && matches!(k.code, KeyCode::Up | KeyCode::Down) {
+                let fields = settings::FIELDS;
+                let at = fields
+                    .iter()
+                    .position(|id| app.focus.contains_path([*id]))
+                    .unwrap_or(4);
+                let i = if k.code == KeyCode::Down {
+                    (at + 1) % 5
+                } else {
+                    (at + 4) % 5
+                };
+                app.focus = FocusState::intent([fields.get(i).copied().unwrap_or("channel")]);
+                continue;
+            }
+            let editing = app.page == Page::Settings
+                && settings::FIELDS
+                    .iter()
+                    .any(|id| app.focus.contains_path([*id]));
+            if editing && matches!(k.code, KeyCode::Esc | KeyCode::Enter) {
+                app.focus = FocusState::intent(["channel"]);
+                continue;
+            }
+            if app.page != Page::Settings && matches!(k.code, KeyCode::Down | KeyCode::Up) {
+                app.focus = FocusState::intent(["builds"]);
+            }
+            if !editing && k.code == KeyCode::Char('q') && task.is_none() {
                 break;
             }
-            action = app.key(k.code);
+            if !editing || matches!(k.code, KeyCode::Tab | KeyCode::BackTab) {
+                action = app.key(k.code);
+            }
             if app.log_offset.is_some() {
                 continue;
             }
             if (app.modal.is_some()
-                || matches!(k.code, KeyCode::Tab | KeyCode::Left | KeyCode::Right))
+                || matches!(k.code, KeyCode::Tab | KeyCode::BackTab)
+                || (!editing && matches!(k.code, KeyCode::Left | KeyCode::Right)))
                 && action.is_none()
             {
                 continue;
@@ -511,7 +639,7 @@ pub async fn start(paths: Paths) -> Result<()> {
             && task.is_none()
         {
             app.begin(&action);
-            let handle = tokio::spawn(action.clone().run(paths.clone(), tx.clone()));
+            let handle = tokio::spawn(action.clone().run(app.paths.clone(), tx.clone()));
             task = Some((action, handle));
         }
     }

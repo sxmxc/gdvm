@@ -4,6 +4,22 @@ use reqwest::Client;
 use serde::{Deserialize, Serialize};
 use std::{fs, time::Duration};
 
+const BUILDS: &str = "https://api.github.com/repos/godotengine/godot-builds/releases";
+
+pub fn channel(id: &str) -> &'static str {
+    let tag = id.strip_suffix("-mono").unwrap_or(id);
+    match tag.rsplit_once('-').map(|(_, s)| s) {
+        Some("stable") => "STABLE",
+        Some(s) if s.starts_with("beta") => "BETA",
+        Some(s) if s.starts_with("rc") => "RC",
+        Some(s) if s.starts_with("dev") => "DEV",
+        _ => "CUSTOM",
+    }
+}
+pub fn preview(id: &str) -> bool {
+    matches!(channel(id), "RC" | "BETA" | "DEV")
+}
+
 const API: &str = "https://api.github.com/repos/godotengine/godot/releases";
 #[derive(Deserialize, Serialize)]
 pub struct Release {
@@ -32,7 +48,7 @@ pub fn client() -> Result<Client> {
         .build()?)
 }
 async fn fetch<T: serde::de::DeserializeOwned>(paths: &Paths, url: &str, key: &str) -> Result<T> {
-    let path = paths.root.join("cache").join(format!("{key}.json"));
+    let path = paths.cache().join(format!("{key}.json"));
     let cached = fs::read(&path)
         .ok()
         .and_then(|b| serde_json::from_slice(&b).ok());
@@ -45,7 +61,11 @@ async fn fetch<T: serde::de::DeserializeOwned>(paths: &Paths, url: &str, key: &s
         return Ok(data);
     }
     let mut req = client()?.get(url);
-    if let Ok(token) = std::env::var("GITHUB_TOKEN") {
+    if let Some(token) = std::env::var("GITHUB_TOKEN")
+        .ok()
+        .filter(|s| !s.trim().is_empty())
+        .or_else(|| paths.settings.github_token.clone())
+    {
         req = req.bearer_auth(token)
     }
     let response = async { req.send().await?.error_for_status()?.bytes().await }.await;
@@ -60,14 +80,23 @@ async fn fetch<T: serde::de::DeserializeOwned>(paths: &Paths, url: &str, key: &s
 }
 pub async fn release(paths: &Paths, tag: &str) -> Result<Release> {
     super::paths::validate(tag)?;
-    let r: Release = fetch(paths, &format!("{API}/tags/{tag}"), tag).await?;
+    let api = if preview(tag) { BUILDS } else { API };
+    let r: Release = fetch(paths, &format!("{api}/tags/{tag}"), tag).await?;
     ensure!(r.tag_name == tag, "Unexpected release tag");
     Ok(r)
 }
-pub async fn available(paths: &Paths) -> Result<Vec<String>> {
-    let releases: Vec<Release> = fetch(paths, &format!("{API}?per_page=100"), "releases").await?;
+pub async fn available(paths: &Paths, pre: bool) -> Result<Vec<String>> {
+    let (api, key) = if pre {
+        (BUILDS, "pre-releases")
+    } else {
+        (API, "releases")
+    };
+    let releases: Vec<Release> = fetch(paths, &format!("{api}?per_page=100"), key).await?;
     let mut ids = Vec::new();
     for r in releases {
+        if preview(&r.tag_name) != pre || channel(&r.tag_name) == "CUSTOM" {
+            continue;
+        }
         for id in [r.tag_name.clone(), format!("{}-mono", r.tag_name)] {
             if super::paths::validate(&id).is_ok() && r.asset(&filename(&id, false)?).is_ok() {
                 ids.push(id)

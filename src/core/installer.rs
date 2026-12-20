@@ -4,8 +4,11 @@ use super::{
     verifier,
 };
 use anyhow::{Context, Result, ensure};
+use sha2::{Digest, Sha512};
 use std::{
+    collections::HashMap,
     fs,
+    io::{Read, Write},
     path::{Path, PathBuf},
 };
 use tokio::{io::AsyncWriteExt, sync::mpsc::Sender, task::spawn_blocking};
@@ -14,6 +17,20 @@ use tokio::{io::AsyncWriteExt, sync::mpsc::Sender, task::spawn_blocking};
 pub enum Progress {
     Stage(&'static str),
     Bytes(u64, Option<u64>),
+    Extract(u64, u64),
+    Hash(String, u64, u64),
+}
+pub fn hash_progress(tx: &Sender<Progress>) -> impl FnMut(&Path, u64, u64) + '_ {
+    move |path, n, total| {
+        if total >= 1024 * 1024 {
+            let name = path
+                .file_name()
+                .unwrap_or_default()
+                .to_string_lossy()
+                .into_owned();
+            let _ = tx.try_send(Progress::Hash(name, n, total));
+        }
+    }
 }
 async fn download(
     paths: &Paths,
@@ -28,10 +45,7 @@ async fn download(
     let url = release.asset(&name)?;
     let client = github::client()?;
     let _ = tx.send(Progress::Stage("Reading SHA512-SUMS.txt")).await;
-    let sums_path = paths
-        .root
-        .join("cache")
-        .join(format!("{tag}-SHA512-SUMS.txt"));
+    let sums_path = paths.cache().join(format!("{tag}-SHA512-SUMS.txt"));
     let sums = match fs::read_to_string(&sums_path) {
         Ok(text) => text,
         Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
@@ -54,16 +68,22 @@ async fn download(
     if dest.is_file() {
         let _ = tx.send(Progress::Stage("Checking cache")).await;
         let path = dest.clone();
-        if spawn_blocking(move || verifier::file(&path)).await?? == expected {
+        let sender = tx.clone();
+        if spawn_blocking(move || verifier::hash_file(&path, &mut hash_progress(&sender))).await??
+            == expected
+        {
             return Ok((dest, expected));
         }
     }
     let mut resp = client.get(url).send().await?.error_for_status()?;
     let total = resp.content_length();
     let tmp = tempfile::NamedTempFile::new_in(paths.downloads())?;
-    let mut out = tokio::fs::File::from_std(tmp.reopen()?);
+    let mut out =
+        tokio::io::BufWriter::with_capacity(256 * 1024, tokio::fs::File::from_std(tmp.reopen()?));
+    let mut digest = Sha512::new();
     let mut bytes = 0;
     while let Some(chunk) = resp.chunk().await? {
+        digest.update(&chunk);
         out.write_all(&chunk).await?;
         bytes += chunk.len() as u64;
         let _ = tx.try_send(Progress::Bytes(bytes, total));
@@ -72,9 +92,8 @@ async fn download(
     drop(out);
     let _ = tx.send(Progress::Bytes(bytes, total)).await;
     let _ = tx.send(Progress::Stage("Checking archive SHA-512")).await;
-    let path = tmp.path().to_owned();
     ensure!(
-        spawn_blocking(move || verifier::file(&path)).await?? == expected,
+        hex::encode(digest.finalize()) == expected,
         "Archive SHA-512 mismatch"
     );
     tmp.persist(&dest)?;
@@ -93,6 +112,61 @@ fn extract(archive: &Path, dir: &Path) -> Result<()> {
     zip.extract(dir)?;
     Ok(())
 }
+// Hash each template while inflating it. Do not read the entire extracted tree again.
+fn extract_templates(archive: &Path, stage: &Path, tx: &Sender<Progress>) -> Result<String> {
+    let mut zip = zip::ZipArchive::new(fs::File::open(archive)?)?;
+    let total = zip.decompressed_size().unwrap_or_default() as u64;
+    let mut done = 0;
+    let mut hashes = HashMap::new();
+    let mut buffer = vec![0; 256 * 1024];
+    for i in 0..zip.len() {
+        let mut entry = zip.by_index(i)?;
+        let name = entry.enclosed_name().context("Unsafe template path")?;
+        ensure!(
+            !entry.is_symlink()
+                && name
+                    .components()
+                    .all(|part| matches!(part, std::path::Component::Normal(_))),
+            "Unsafe template entry"
+        );
+        if !name.starts_with("templates") {
+            continue;
+        }
+        let dest = stage.join(name);
+        if entry.is_dir() {
+            fs::create_dir_all(dest)?;
+            continue;
+        }
+        fs::create_dir_all(dest.parent().context("Missing template parent")?)?;
+        let mut file = fs::File::create_new(&dest)?;
+        let mut digest = Sha512::new();
+        loop {
+            let n = entry.read(&mut buffer)?;
+            if n == 0 {
+                break;
+            }
+            file.write_all(&buffer[..n])?;
+            digest.update(&buffer[..n]);
+            done += n as u64;
+            let _ = tx.try_send(Progress::Extract(done, total));
+        }
+        #[cfg(unix)]
+        if let Some(mode) = entry.unix_mode() {
+            use std::os::unix::fs::PermissionsExt;
+            file.set_permissions(fs::Permissions::from_mode(mode & 0o777))?;
+        }
+        hashes.insert(dest, hex::encode(digest.finalize()));
+    }
+    let root = stage.join("templates");
+    ensure!(
+        root.join("version.txt").is_file(),
+        "Invalid template archive"
+    );
+    verifier::tree_with(&root, &mut |path| {
+        hashes.remove(path).context("Unexpected extracted file")
+    })
+}
+
 fn find_binary(dir: &Path) -> Result<Option<PathBuf>> {
     let mut files = fs::read_dir(dir)?.collect::<std::io::Result<Vec<_>>>()?;
     files.sort_by_key(|e| e.file_name());
@@ -134,6 +208,10 @@ pub async fn install(
             !build.custom,
             "Register custom templates with the custom build"
         );
+        ensure!(
+            build.template_receipt.is_none() || !build.templates.try_exists()?,
+            "Templates already present. Press v to verify them."
+        );
         existing = Some(build);
     } else {
         ensure!(
@@ -146,8 +224,12 @@ pub async fn install(
         .send(Progress::Stage("Extracting and hashing files"))
         .await;
     spawn_blocking(move || {
-        let parent = if templates {
-            paths.templates.clone()
+        let parent = if let Some(build) = &existing {
+            build
+                .templates
+                .parent()
+                .context("Missing template parent")?
+                .to_owned()
         } else {
             paths.versions()
         };
@@ -160,14 +242,10 @@ pub async fn install(
         };
         let dir = paths.versions().join(&id);
         if let Some(mut build) = existing {
-            extract(&archive, stage.path())?;
             let source = stage.path().join("templates");
-            ensure!(
-                source.join("version.txt").is_file(),
-                "Invalid template archive"
-            );
-            let expected = receipt(verifier::tree(&source)?);
+            let expected = receipt(extract_templates(&archive, stage.path(), &tx)?);
             if build.templates.try_exists()? {
+                let _ = tx.blocking_send(Progress::Stage("Comparing existing templates"));
                 ensure!(
                     !build.templates.is_symlink()
                         && verifier::tree(&build.templates)? == expected.installed,
@@ -235,6 +313,7 @@ mod tests {
 
         let dir = tempfile::tempdir_in("target")?;
         let paths = Paths {
+            settings: Default::default(),
             root: dir.path().join("gdvm"),
             templates: dir.path().join("tpl"),
             cwd: dir.path().to_owned(),
@@ -285,9 +364,16 @@ mod tests {
         let build = paths.load(id)?;
         assert!(build.executable().is_file());
         assert!(paths.templates.join("4.4.stable/version.txt").is_file());
-        verifier::verify(&paths, &build)?;
+        verifier::verify(&paths, &build, |_, _, _| {})?;
         fs::write(paths.downloads().join(filename), "corrupted")?;
-        assert!(verifier::verify(&paths, &build).is_err());
+        assert!(verifier::verify(&paths, &build, |_, _, _| {}).is_err());
+        let keep = paths.downloads().join("unrelated.zip");
+        fs::write(&keep, "keep")?;
+        paths.clear_downloads()?;
+        assert!(keep.is_file() && paths.archives()?.is_empty());
+        verifier::verify(&paths, &build, |_, _, _| {})?;
+        fs::write(build.templates.join("version.txt"), "tampered")?;
+        assert!(verifier::verify(&paths, &build, |_, _, _| {}).is_err());
         Ok(())
     }
 }

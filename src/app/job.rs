@@ -10,7 +10,9 @@ use tokio::sync::mpsc::Sender;
 
 #[derive(Clone)]
 pub(super) enum Job {
-    Releases,
+    Releases(bool),
+    Clear,
+    Repair,
     Engine(String),
     Templates(String),
     Select {
@@ -27,14 +29,16 @@ pub(super) enum Job {
 }
 
 pub(super) enum Outcome {
-    Releases(Vec<String>),
+    Releases(Vec<String>, Option<String>),
     Changed,
 }
 
 impl Job {
     pub fn label(&self) -> String {
         match self {
-            Self::Releases => "Fetch GitHub releases".into(),
+            Self::Releases(_) => "Fetch GitHub releases".into(),
+            Self::Clear => "Clear download cache".into(),
+            Self::Repair => "Repair Godot shim".into(),
             Self::Engine(id) => format!("Install {id}"),
             Self::Templates(id) => format!("Templates for {id}"),
             Self::Select { id, local: true } => format!("Pin {id} in .godot-version"),
@@ -47,7 +51,37 @@ impl Job {
     pub async fn run(self, paths: Paths, tx: Sender<Progress>) -> Result<Outcome> {
         let templates = matches!(self, Self::Templates(_));
         match self {
-            Self::Releases => return Ok(Outcome::Releases(github::available(&paths).await?)),
+            Self::Clear => tokio::task::spawn_blocking(move || paths.clear_downloads()).await??,
+            Self::Repair => {
+                tokio::task::spawn_blocking(move || paths.setup_shim()).await??;
+            }
+            Self::Releases(pre) => {
+                let mut ids = vec![];
+                let mut warning = None;
+                for preview in [true, false] {
+                    if preview && !pre {
+                        continue;
+                    }
+                    let source = if preview { "godot-builds" } else { "godot" };
+                    let _ = tx
+                        .send(Progress::Stage(if preview {
+                            "Fetching beta, RC and dev builds"
+                        } else {
+                            "Fetching stable releases"
+                        }))
+                        .await;
+                    match github::available(&paths, preview).await {
+                        Ok(list) => ids.extend(list),
+                        Err(e) => warning = Some(format!("{source} unavailable · {e:#}")),
+                    }
+                }
+                if ids.is_empty()
+                    && let Some(error) = warning
+                {
+                    anyhow::bail!(error)
+                }
+                return Ok(Outcome::Releases(ids, warning));
+            }
             Self::Engine(id) | Self::Templates(id) => {
                 installer::install(paths, id, templates, tx).await?
             }
@@ -67,8 +101,10 @@ impl Job {
                 let _ = tx
                     .send(Progress::Stage("Checking archives and installed files"))
                     .await;
-                tokio::task::spawn_blocking(move || verifier::verify(&paths, &paths.load(&id)?))
-                    .await??;
+                tokio::task::spawn_blocking(move || {
+                    verifier::verify(&paths, &paths.load(&id)?, installer::hash_progress(&tx))
+                })
+                .await??;
             }
             Self::Remove(id) => tokio::task::spawn_blocking(move || paths.remove(&id)).await??,
         }

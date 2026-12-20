@@ -4,12 +4,13 @@ use ratatui::backend::TestBackend;
 fn navigate_and_filter() -> Result<()> {
     let tmp = tempfile::tempdir_in("target")?;
     let mut app = App::new(Paths {
+        settings: Default::default(),
         root: tmp.path().join("gdvm"),
         templates: tmp.path().join("templates"),
         cwd: tmp.path().to_owned(),
     });
     app.releases = vec!["4.4-stable".into(), "4.5-stable".into()];
-    app.update(Msg::Tab(true));
+    app.update(Msg::Tab(Page::Available));
     let mut runtime = Ratcn::new()
         .focus(|a: &App| &a.focus, Msg::Focus)
         .modals(|a| &a.modals);
@@ -50,6 +51,7 @@ async fn custom_build_lifecycle() -> Result<()> {
     fs::write(&binary, "editor")?;
     fs::create_dir(&templates)?;
     let mut app = App::new(Paths {
+        settings: Default::default(),
         root: dir.join("gdvm"),
         templates: dir.join("tpl"),
         cwd: dir.clone(),
@@ -89,7 +91,7 @@ async fn custom_build_lifecycle() -> Result<()> {
     assert!(!app.toasts.is_empty());
     fs::remove_file(templates.join("new"))?;
     fs::write(&binary, "changed")?;
-    assert!(crate::core::verifier::verify(&app.paths, &app.builds[0]).is_err());
+    assert!(crate::core::verifier::verify(&app.paths, &app.builds[0], |_, _, _| {}).is_err());
     app.key(KeyCode::Char('d'));
     app.update(Msg::Close);
     assert!(app.paths.load("nightly").is_ok());
@@ -105,18 +107,22 @@ async fn custom_build_lifecycle() -> Result<()> {
 fn edition_and_text_filters_combine() -> Result<()> {
     let tmp = tempfile::tempdir_in("target")?;
     let mut app = App::new(Paths {
+        settings: Default::default(),
         root: tmp.path().join("gdvm"),
         templates: tmp.path().join("tpl"),
         cwd: tmp.path().to_owned(),
     });
-    assert!(matches!(app.key(KeyCode::Tab), Some(Job::Releases)));
+    assert!(matches!(app.key(KeyCode::Tab), Some(Job::Releases(false))));
     app.finish(
-        Job::Releases,
-        Ok(Outcome::Releases(vec![
-            "4.4-stable".into(),
-            "4.4-stable-mono".into(),
-            "4.5-stable-mono".into(),
-        ])),
+        Job::Releases(false),
+        Ok(Outcome::Releases(
+            vec![
+                "4.4-stable".into(),
+                "4.4-stable-mono".into(),
+                "4.5-stable-mono".into(),
+            ],
+            None,
+        )),
     );
     app.key(KeyCode::Char('m'));
     assert_eq!(app.ids(), ["4.4-stable"]);
@@ -129,5 +135,127 @@ fn edition_and_text_filters_combine() -> Result<()> {
     assert!(matches!(app.key(KeyCode::Char('i')),Some(Job::Engine(id)) if id=="4.5-stable-mono"));
     app.key(KeyCode::Esc);
     assert_eq!(app.ids().len(), 3);
+    Ok(())
+}
+
+#[test]
+fn settings_round_trip_and_global_preservation() -> Result<()> {
+    let root = tempfile::tempdir_in("target")?;
+    let home = root.path().canonicalize()?;
+    let mut app = App::new(Paths {
+        root: home.join(".gdvm"),
+        templates: home.join("templates"),
+        cwd: home.clone(),
+        settings: Default::default(),
+    });
+    app.paths.set_global(Some("4.4-stable".into()))?;
+    app.update(Msg::Tab(Page::Settings));
+    let values = [
+        home.join("builds"),
+        home.join("cache"),
+        home.join("exports"),
+    ];
+    for (i, value) in values.iter().enumerate() {
+        app.update(Msg::Setting(
+            i,
+            InputState::new(value.display().to_string()),
+        ));
+    }
+    app.update(Msg::Setting(3, InputState::new("sensitive-value")));
+    app.update(Msg::Previews(true));
+    app.key(KeyCode::Char('s'));
+    assert_eq!(app.paths.global()?.as_deref(), Some("4.4-stable"));
+    app.paths.set_global(None)?;
+    let config: toml::Value = toml::from_str(&std::fs::read_to_string(
+        app.paths.root.join("config.toml"),
+    )?)?;
+    assert_eq!(config["github_token"].as_str(), Some("sensitive-value"));
+    assert_eq!(config["include_prereleases"].as_bool(), Some(true));
+    assert_eq!(app.paths.versions(), values[0]);
+    assert_eq!(app.paths.cache(), values[1]);
+    assert_eq!(
+        app.paths.folder("4.8-rc3-mono"),
+        values[2].join("4.8.rc3.mono")
+    );
+    let mut runtime = Ratcn::new()
+        .focus(|a: &App| &a.focus, Msg::Focus)
+        .modals(|a| &a.modals);
+    let mut terminal = Terminal::new(TestBackend::new(80, 24))?;
+    for page in [Page::Settings, Page::Available, Page::Installed] {
+        app.releases = vec![
+            "4.8-dev1".into(),
+            "4.5-beta2-mono".into(),
+            "4.4-stable".into(),
+            "4.5-rc3".into(),
+        ];
+        app.update(Msg::Tab(page));
+        app.progress = Some(Progress::Bytes(35, Some(100)));
+        terminal.draw(|f| ui::render(f, &app, &mut runtime, &mut Default::default()))?;
+        let b = terminal.backend().buffer();
+        let screen: String = b.content.iter().map(|cell| cell.symbol()).collect();
+        assert!(!screen.contains("sensitive-value"));
+        for text in [
+            "Global:",
+            "Local (.godot-version):",
+            "Cache:",
+            "Settings",
+            "Available Releases",
+            "[q] Quit",
+        ] {
+            assert!(screen.contains(text), "{text} missing on {page:?}");
+        }
+        if page == Page::Available {
+            for text in [
+                "[Enter/i]",
+                "[p] Channel",
+                "[m] Edition",
+                "[g] Set global",
+                "DEV",
+                "BETA",
+                "RC",
+            ] {
+                assert!(screen.contains(text), "{text}");
+            }
+        }
+    }
+    Ok(())
+}
+
+#[tokio::test]
+async fn merge_stable_and_preview_sources() -> Result<()> {
+    use std::fs;
+    let tmp = tempfile::tempdir_in("target")?;
+    let paths = Paths {
+        root: tmp.path().join("gdvm"),
+        templates: tmp.path().join("tpl"),
+        cwd: tmp.path().to_owned(),
+        settings: Default::default(),
+    };
+    fs::create_dir_all(paths.cache())?;
+    for (source, tags) in [
+        ("releases", vec!["4.4-stable", "4.5-dev1"]),
+        (
+            "pre-releases",
+            vec!["4.4-stable", "4.5-rc1", "4.5-beta2", "4.5-dev1"],
+        ),
+    ] {
+        let releases=tags.iter().map(|tag|serde_json::json!({"tag_name":tag,"assets":[{"name":github::filename(tag,false).unwrap(),"browser_download_url":"https://example.invalid"}]})).collect::<Vec<_>>();
+        fs::write(
+            paths.cache().join(format!("{source}.json")),
+            serde_json::to_vec(&releases)?,
+        )?;
+    }
+    let mut app = App::new(paths.clone());
+    app.update(Msg::Tab(Page::Available));
+    let job = app.key(KeyCode::Char('p')).unwrap();
+    let (tx, _rx) = mpsc::channel(4);
+    let result = job.clone().run(paths, tx).await;
+    app.finish(job, result);
+    assert_eq!(
+        app.ids(),
+        ["4.5-rc1", "4.5-beta2", "4.5-dev1", "4.4-stable"]
+    );
+    app.key(KeyCode::Char('p'));
+    assert_eq!(app.ids(), ["4.4-stable"]);
     Ok(())
 }

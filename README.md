@@ -5,27 +5,37 @@ Run `gdvm` in a terminal to manage Godot editors and export templates. All manag
 ## First launch
 
 1. Open `gdvm` in your project directory. Press **Tab** for Available Releases.
-2. Press **m** to cycle through All, Standard, and .NET (Mono). Press **/** to search by version, then **Enter** to apply. **Esc** clears both filters.
+2. Press **p** to include beta, RC and dev releases. Press **m** to cycle through All, Standard, and .NET (Mono). Press **/** to search by version, then **Enter** to apply. **Esc** clears the search and edition filters.
 3. Select a build with **↑/↓** and press **i** to install it. When installation finishes, press **t** for its export templates and **v** to verify the files.
-4. Press **u** to set the global default or **l** to write `.godot-version` in the directory shown at the top of the screen.
+4. Press **g** to set the global default or **l** to write `.godot-version` in the directory shown at the top of the screen.
 5. After setting up the shim, run `godot --version` from your project to check which editor it uses.
 
 ## Controls
 
 | Keys | Action |
 | --- | --- |
-| Tab or ←/→ | Switch between Installed and Available Releases |
+| Tab, Shift+Tab or ←/→ | Cycle through Installed, Available Releases, and Settings |
+| p | Toggle pre-releases in Available Releases |
 | ↑/↓ or click | Select a build and inspect its paths and verification status |
 | m, /, Esc | Cycle edition, search by version, clear filters |
 | f | Reload the release list or retry a failed request |
-| i, t, v | Install the selected engine, install its templates, verify SHA-512 |
-| u, l | Set global default or local project pin |
+| Enter or i, t, v | Install the selected engine, install its templates, verify SHA-512 |
+| g, l | Set global default or local project pin |
 | r | Register a local executable with an ID and optional template directory |
 | d | Review and confirm removal |
 | a | Open recent activity and errors. Use ↑/↓ to browse and Esc to return |
+| c | Confirm removal of downloaded archives |
 | q | Quit when idle |
 
-Use Tab to move between dialog fields and buttons, Enter to submit or activate the focused button, and Esc to cancel. Custom builds with IDs ending in `-mono` appear in the .NET filter. The activity panel shows download progress and retains the latest 60 entries for the session.
+Use Tab to move between dialog fields and buttons, Enter to submit or activate the focused button, and Esc to cancel. Custom builds with IDs ending in `-mono` appear in the .NET filter. The activity panel shows download, checksum and extraction progress and retains the latest 60 entries for the session.
+
+## Settings
+
+Use ↑/↓ or click a field to edit. Enter or Esc leaves the field so shortcuts work again. Press **p** to change the default release channel, **s** to save, or **h** to repair the shim. The Settings tab shows whether the launcher is on PATH. Repair creates the launcher but leaves your PATH unchanged.
+
+Settings live in `~/.gdvm/config.toml`. Enter absolute directory paths, use `~/`, or clear a field to restore its default. The defaults are `~/.gdvm/versions`, `~/.gdvm/cache`, and the platform's Godot export template directory. Changing the versions directory switches the manager and shim to that library. No files move. Previously installed templates retain their recorded paths. Configure Godot separately if it needs to find a custom directory.
+
+The GitHub token field is masked on screen and stored as plain text in the configuration file. Set `GITHUB_TOKEN` instead to keep it out of the file. The environment variable takes priority.
 
 ## Install and set up the shim
 
@@ -57,8 +67,10 @@ The launcher searches for the nearest `.godot-version` starting in the current d
 
 ## Storage and verification
 
-- GitHub metadata is cached for one hour, with stale data available on request failure. Set `GITHUB_TOKEN` for authenticated API requests. The release list shows matching platform assets from the latest 100 releases.
-- Downloads in `~/.gdvm/cache/downloads` must match the release's `SHA512-SUMS.txt` before extraction. Offline verification checks cached archives and installed files against digests in `~/.gdvm/versions/<id>/manifest.json`. Keep the archives for verification. Custom builds use a baseline recorded at registration.
+Downloads are hashed as they arrive. The published SHA-512 must match before extraction. Template files are hashed while decompressing. A cached archive is rechecked before reuse. Large archives can still take time, especially on slow disks.
+
+- GitHub metadata is cached for one hour, with stale data available on request failure. Set `GITHUB_TOKEN` for authenticated API requests. The release list checks up to 100 releases per source, using `godotengine/godot` for stable builds and `godotengine/godot-builds` for previews.
+- Downloads in `~/.gdvm/cache/downloads` must match the release's `SHA512-SUMS.txt` before extraction. Offline verification checks cached archives and installed files against digests in `~/.gdvm/versions/<id>/manifest.json`. Clearing the download cache removes only Godot ZIP and TPZ files in its downloads folder. Verification always checks installed files and checks archives when present. Custom builds use a baseline recorded at registration.
 - Templates go under Godot's data directory in `export_templates`, for example `4.4.stable.mono`. Existing directories are protected. Custom paths are recorded for inspection and verification. Registration leaves Godot's own lookup configuration unchanged.
 - Removing a managed engine clears a matching global default. Custom files, templates, downloads and project pins are preserved.
 
