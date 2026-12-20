@@ -13,10 +13,9 @@ check:
 test:
     cargo test
 
-# Install gdvm and create the godot shim
+# Install gdvm
 install-local:
     cargo install --path .
-    gdvm --setup-shim
 
 dist-plan:
     dist plan

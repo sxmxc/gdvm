@@ -362,7 +362,7 @@ mod tests {
         }
         assert!(progress);
         let build = paths.load(id)?;
-        assert!(build.executable().is_file());
+        assert!(build.binary.is_file());
         assert!(paths.templates.join("4.4.stable/version.txt").is_file());
         verifier::verify(&paths, &build, |_, _, _| {})?;
         fs::write(paths.downloads().join(filename), "corrupted")?;

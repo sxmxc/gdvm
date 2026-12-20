@@ -95,35 +95,6 @@ impl Paths {
             cwd: std::env::current_dir()?,
         })
     }
-    pub fn setup_shim(&self) -> Result<PathBuf> {
-        let bin = self.root.join("bin");
-        fs::create_dir_all(&bin)?;
-        let target = bin.join(if cfg!(windows) { "godot.exe" } else { "godot" });
-        let exe = std::env::current_exe()?.canonicalize()?;
-        #[cfg(unix)]
-        if target.canonicalize().ok().as_ref() != Some(&exe) {
-            ensure!(
-                !target.exists() || target.is_symlink(),
-                "A regular file already exists at {}",
-                target.display()
-            );
-            let stage = tempfile::tempdir_in(&bin)?;
-            let link = stage.path().join("godot");
-            std::os::unix::fs::symlink(&exe, &link)?;
-            fs::rename(link, target)?;
-        }
-        #[cfg(windows)]
-        {
-            ensure!(
-                !target.is_symlink(),
-                "Refusing to overwrite a linked launcher"
-            );
-            let tmp = tempfile::NamedTempFile::new_in(&bin)?;
-            fs::copy(exe, tmp.path())?;
-            tmp.persist(target)?;
-        }
-        Ok(bin)
-    }
     pub fn versions(&self) -> PathBuf {
         self.settings
             .versions_dir
@@ -142,35 +113,6 @@ impl Paths {
             .as_deref()
             .unwrap_or(&self.templates)
     }
-    pub fn shim_status(&self) -> String {
-        let exe = if cfg!(windows) { "godot.exe" } else { "godot" };
-        let bin = self.root.join("bin");
-        let shim = bin.join(exe);
-        let mut status = if shim.is_file() {
-            "Installed"
-        } else {
-            "Missing"
-        };
-        #[cfg(unix)]
-        if shim.is_file()
-            && shim.canonicalize().ok()
-                != std::env::current_exe().and_then(|p| p.canonicalize()).ok()
-        {
-            status = "Needs repair"
-        }
-        let dirs = std::env::var_os("PATH").unwrap_or_default();
-        let on_path = std::env::split_paths(&dirs).any(|d| d == bin);
-        let first = std::env::split_paths(&dirs).find(|d| d.join(exe).is_file());
-        let path = if !on_path {
-            "off PATH"
-        } else if first.is_some_and(|d| d != bin) {
-            "shadowed on PATH"
-        } else {
-            "on PATH"
-        };
-        format!("{status} · {path}")
-    }
-
     pub fn save_settings(&mut self, settings: Settings) -> Result<()> {
         for path in [
             &settings.versions_dir,

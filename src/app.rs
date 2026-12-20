@@ -146,7 +146,23 @@ impl App {
             effects: Default::default(),
         };
         app.refresh();
+        app.select_preferred();
         app
+    }
+    fn select_preferred(&mut self) {
+        let Some(id) = self.local.as_deref().or(self.global.as_deref()) else {
+            return;
+        };
+        if let Some(row) = self.ids().iter().position(|&item| item == id) {
+            self.row = row;
+        } else if !self.builds.iter().any(|b| b.id == id) {
+            self.report(
+                format!(
+                    "{id} is not installed. Choose a build or install it from Available Releases."
+                ),
+                true,
+            );
+        }
     }
     fn refresh(&mut self) {
         if let Err(err) = self.reload() {
@@ -161,8 +177,16 @@ impl App {
             .filter(|b| b.has_templates())
             .map(|b| b.id.clone())
             .collect();
-        self.global = self.paths.global()?;
-        self.local = self.paths.local()?;
+        // Preserve exact custom IDs before expanding shorthand such as 4.4.
+        let resolve = |id: String| {
+            if self.builds.iter().any(|b| b.id == id) {
+                id
+            } else {
+                crate::core::paths::normalize(&id)
+            }
+        };
+        self.global = self.paths.global()?.map(resolve);
+        self.local = self.paths.local()?.map(resolve);
         self.cache = self
             .paths
             .archives()?
@@ -170,7 +194,6 @@ impl App {
             .filter_map(|f| f.metadata().ok())
             .map(|m| m.len())
             .sum();
-        self.form.shim = self.paths.shim_status();
         self.row = self.row.min(self.ids().len().saturating_sub(1));
         self.scroll = self.scroll.min(self.row);
         Ok(())
@@ -255,7 +278,10 @@ impl App {
                         self.releases = ids;
                         format!("{} release builds available", self.releases.len())
                     }
-                    Outcome::Changed => format!("{} complete", job.label()),
+                    Outcome::Changed => match &job {
+                        Job::Launch(id) => format!("Started {id}"),
+                        _ => format!("{} complete", job.label()),
+                    },
                 };
                 if let Job::Remove(id) | Job::Templates(id) = &job {
                     self.checks.remove(id);
@@ -294,11 +320,11 @@ impl App {
                 } else {
                     FocusState::intent(["builds"])
                 };
-                if tab == Page::Settings {
-                    self.form.shim = self.paths.shim_status();
-                }
                 self.row = 0;
                 self.scroll = 0;
+                if tab == Page::Installed {
+                    self.select_preferred();
+                }
                 self.fade();
                 if tab == Page::Available
                     && self.progress.is_none()
@@ -389,7 +415,6 @@ impl App {
                             Err(e) => self.report(format!("Save settings · {e:#}"), true),
                         }
                     }
-                    KeyCode::Char('h') if self.progress.is_none() => return Some(Job::Repair),
                     KeyCode::Char('p') => self.form.previews = !self.form.previews,
                     _ => {}
                 }
@@ -439,6 +464,7 @@ impl App {
         let build = self.builds.iter().find(|b| b.id == id);
         let installed = build.is_some();
         match key {
+            KeyCode::Enter | KeyCode::Char('o') if installed => Some(Job::Launch(id)),
             KeyCode::Char('i') | KeyCode::Enter if !installed => Some(Job::Engine(id)),
             KeyCode::Char('t') if build.is_some_and(|b| !b.custom) => Some(Job::Templates(id)),
             KeyCode::Char('g' | 'u' | 'l') if installed => Some(Job::Select {

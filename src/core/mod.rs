@@ -32,19 +32,6 @@ impl Build {
             .read_dir()
             .is_ok_and(|mut d| d.next().is_some())
     }
-    pub fn executable(&self) -> PathBuf {
-        if cfg!(windows)
-            && let Some(stem) = self.binary.file_stem()
-        {
-            let console = self
-                .binary
-                .with_file_name(format!("{}_console.exe", stem.to_string_lossy()));
-            if console.is_file() {
-                return console;
-            }
-        }
-        self.binary.clone()
-    }
     pub fn write(&self, dir: &Path) -> Result<()> {
         save(&dir.join("manifest.json"), serde_json::to_vec_pretty(self)?)
     }
@@ -122,9 +109,38 @@ impl Paths {
         fs::rename(stage, dest)?;
         Ok(())
     }
+    pub fn launch(&self, id: &str) -> Result<std::process::Child> {
+        use std::process::{Command, Stdio};
+        let build = self.load(id)?;
+        ensure!(
+            build
+                .binary
+                .canonicalize()
+                .context("Missing editor executable")?
+                != std::env::current_exe()?.canonicalize()?,
+            "Cannot launch gdvm as an editor"
+        );
+        let mut command = Command::new(&build.binary);
+        if let Some(project) = self
+            .cwd
+            .ancestors()
+            .find(|dir| dir.join("project.godot").is_file())
+        {
+            command.current_dir(project).arg("--editor");
+        } else {
+            command.current_dir(&self.cwd).arg("--project-manager");
+        }
+        command
+            .stdin(Stdio::null())
+            .stdout(Stdio::null())
+            .stderr(Stdio::null())
+            .spawn()
+            .with_context(|| format!("Could not start {}", build.binary.display()))
+    }
+
     pub fn select(&self, id: &str, local: bool) -> Result<()> {
         let build = self.load(id)?;
-        ensure!(build.executable().is_file(), "Missing executable");
+        ensure!(build.binary.is_file(), "Missing executable");
         if local {
             save(&self.cwd.join(".godot-version"), format!("{}\n", build.id))
         } else {

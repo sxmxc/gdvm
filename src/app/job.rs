@@ -12,7 +12,7 @@ use tokio::sync::mpsc::Sender;
 pub(super) enum Job {
     Releases(bool),
     Clear,
-    Repair,
+    Launch(String),
     Engine(String),
     Templates(String),
     Select {
@@ -38,7 +38,7 @@ impl Job {
         match self {
             Self::Releases(_) => "Fetch GitHub releases".into(),
             Self::Clear => "Clear download cache".into(),
-            Self::Repair => "Repair Godot shim".into(),
+            Self::Launch(id) => format!("Launch {id}"),
             Self::Engine(id) => format!("Install {id}"),
             Self::Templates(id) => format!("Templates for {id}"),
             Self::Select { id, local: true } => format!("Pin {id} in .godot-version"),
@@ -52,8 +52,10 @@ impl Job {
         let templates = matches!(self, Self::Templates(_));
         match self {
             Self::Clear => tokio::task::spawn_blocking(move || paths.clear_downloads()).await??,
-            Self::Repair => {
-                tokio::task::spawn_blocking(move || paths.setup_shim()).await??;
+            Self::Launch(id) => {
+                let mut editor = paths.launch(&id)?;
+                // Reap the editor without tying its lifetime to the terminal UI.
+                std::thread::spawn(move || editor.wait());
             }
             Self::Releases(pre) => {
                 let mut ids = vec![];

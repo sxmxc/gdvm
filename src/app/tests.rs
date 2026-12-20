@@ -259,3 +259,73 @@ async fn merge_stable_and_preview_sources() -> Result<()> {
     assert_eq!(app.ids(), ["4.4-stable"]);
     Ok(())
 }
+
+#[test]
+fn launch_uses_selection_without_changing_preferences() -> Result<()> {
+    let tmp = tempfile::tempdir_in("target")?;
+    let root = tmp.path().canonicalize()?;
+    let paths = Paths {
+        settings: Default::default(),
+        root: root.join("gdvm"),
+        templates: root.join("templates"),
+        cwd: root.join("project"),
+    };
+    let binary = root.join("editor");
+    std::fs::write(&binary, "editor")?;
+    for id in ["alternate", "default", "pinned"] {
+        paths.register(id, &binary, None)?;
+    }
+    paths.select("default", false)?;
+    assert_eq!(App::new(paths.clone()).selected(), Some("default"));
+    paths.select("pinned", true)?;
+    let mut app = App::new(paths.clone());
+    assert_eq!(app.selected(), Some("pinned"));
+    app.update(Msg::Row(0));
+    assert!(matches!(app.key(KeyCode::Enter), Some(Job::Launch(id)) if id == "alternate"));
+    assert!(matches!(app.update(Msg::Action('o')), Some(Job::Launch(id)) if id == "alternate"));
+    assert_eq!(paths.local()?.as_deref(), Some("pinned"));
+    assert_eq!(paths.global()?.as_deref(), Some("default"));
+    app.releases = vec!["new".into(), "pinned".into()];
+    app.update(Msg::Tab(Page::Available));
+    assert!(matches!(app.key(KeyCode::Enter), Some(Job::Engine(id)) if id == "new"));
+    app.update(Msg::Row(1));
+    assert!(matches!(app.key(KeyCode::Enter), Some(Job::Launch(id)) if id == "pinned"));
+    app.update(Msg::Tab(Page::Installed));
+    assert_eq!(app.selected(), Some("pinned"));
+    paths.register("4.4-stable", &binary, None)?;
+    std::fs::write(paths.cwd.join(".godot-version"), "4.4")?;
+    assert_eq!(App::new(paths.clone()).selected(), Some("4.4-stable"));
+    paths.register("4.4", &binary, None)?;
+    assert_eq!(App::new(paths.clone()).selected(), Some("4.4"));
+    std::fs::remove_file(binary)?;
+    assert!(paths.launch("pinned").is_err());
+    Ok(())
+}
+
+#[cfg(unix)]
+#[test]
+fn launches_editor_in_nearest_project_or_opens_project_manager() -> Result<()> {
+    use std::{fs, os::unix::fs::PermissionsExt};
+    let tmp = tempfile::tempdir_in("target")?;
+    let root = tmp.path().canonicalize()?;
+    let project = root.join("my game");
+    let child = project.join("scenes");
+    fs::create_dir_all(&child)?;
+    let paths = Paths {
+        settings: Default::default(),
+        root: root.join("gdvm"),
+        templates: root.join("templates"),
+        cwd: child.clone(),
+    };
+    let editor = root.join("test editor");
+    fs::write(&editor, "#!/bin/sh\nprintf '%s' \"$@\" > args\n")?;
+    fs::set_permissions(&editor, fs::Permissions::from_mode(0o755))?;
+    paths.register("test", &editor, None)?;
+    assert!(paths.launch("test")?.wait()?.success());
+    assert_eq!(fs::read_to_string(child.join("args"))?, "--project-manager");
+    fs::write(root.join("project.godot"), "")?;
+    fs::write(project.join("project.godot"), "")?;
+    assert!(paths.launch("test")?.wait()?.success());
+    assert_eq!(fs::read_to_string(project.join("args"))?, "--editor");
+    Ok(())
+}

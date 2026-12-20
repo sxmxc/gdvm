@@ -7,9 +7,7 @@ Install Rust and [just](https://just.systems). From the repository root, run `ju
 | `just dev` or `just run` | Open the terminal interface from source |
 | `just check` | Check formatting and run Clippy with warnings treated as errors |
 | `just test` | Run the Rust tests |
-| `just install-local` | Install gdvm with Cargo and run `gdvm --setup-shim` |
-
-After a local install, follow the [PATH instructions](../README.md#install-gdvm) for your shell.
+| `just install-local` | Install gdvm with Cargo |
 
 ## Prepare a release
 

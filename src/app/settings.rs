@@ -13,7 +13,6 @@ pub const FIELDS: [&str; 4] = [
 pub struct Form {
     pub fields: [InputState; 4],
     pub previews: bool,
-    pub shim: String,
 }
 
 impl Form {
@@ -32,7 +31,6 @@ impl Form {
                 })
             }),
             previews: paths.settings.include_prereleases,
-            shim: paths.shim_status(),
         }
     }
 

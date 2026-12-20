@@ -179,7 +179,7 @@ type Surface<'a> = DeclareCtx<'a, App, Msg>;
 fn action(ctx: &mut Surface<'_>, key: char, title: &'static str, rect: Rect, busy: bool) {
     let variant = match key {
         'd' => ButtonVariant::Destructive,
-        's' | 'i' => ButtonVariant::Default,
+        's' | 'i' | 'o' => ButtonVariant::Default,
         _ => ButtonVariant::Secondary,
     };
     ctx.component(
@@ -198,8 +198,8 @@ fn settings(ctx: &mut Surface<'_>, app: &App, area: Rect) {
         .border_style(Color::DarkGray);
     let inner = panel.inner(area);
     ctx.paint_widget(panel, area);
-    let [fields, channel, shim, notes, actions] =
-        Layout::vertical([Length(6), Length(1), Length(1), Min(0), Length(1)]).areas(inner);
+    let [fields, channel, notes, actions] =
+        Layout::vertical([Length(6), Length(1), Min(0), Length(1)]).areas(inner);
     for (i, id) in FIELDS.iter().copied().enumerate() {
         let rows = Layout::vertical([Length(3); 2]).split(fields);
         let cols = Layout::horizontal([Percentage(50); 2]).split(rows[i / 2]);
@@ -220,10 +220,6 @@ fn settings(ctx: &mut Surface<'_>, app: &App, area: Rect) {
             .checked(|a: &App| a.form.previews, Msg::Previews),
         channel,
     );
-    ctx.paint_widget(
-        Paragraph::new(format!(" Godot shim   {}", app.form.shim).cyan()),
-        shim,
-    );
     if notes.height >= 2 {
         ctx.paint_widget(
             Paragraph::new(vec![
@@ -238,11 +234,10 @@ fn settings(ctx: &mut Surface<'_>, app: &App, area: Rect) {
             notes,
         );
     }
-    let [save, clear, repair] = Layout::horizontal([Ratio(1, 3); 3]).areas(actions);
+    let [save, clear] = Layout::horizontal([Ratio(1, 2); 2]).areas(actions);
     let busy = app.progress.is_some();
     action(ctx, 's', "[s] Save settings", save, busy);
     action(ctx, 'c', "[c] Clear cache", clear, busy);
-    action(ctx, 'h', "[h] Repair shim", repair, busy);
 }
 
 fn header(f: &mut Frame, app: &App, area: Rect) -> Rect {
@@ -419,7 +414,8 @@ fn browser(ctx: &mut Surface<'_>, app: &App, area: Rect, ids: &[&str]) {
             }
         });
         lines.push(Line::raw(format!("SHA-512   {status}")));
-        lines.push(path_line("Engine", &build.executable()));
+        lines.push(path_line("Engine", &build.binary));
+        buttons.push(('o', "[Enter] Launch editor"));
         lines.push(path_line("Templates", &build.templates));
         if !build.custom {
             buttons.push(('t', "[t] Download templates"))
@@ -456,12 +452,19 @@ fn footer(f: &mut Frame, app: &App, area: Rect) {
         vec![" [Tab] Next   [Enter] Confirm   [Esc] Cancel"]
     } else if app.page == Page::Settings {
         vec![
-            " [↑/↓] Fields   [Enter/Esc] End edit   [p] Channel   [h] Repair shim",
+            " [↑/↓] Fields   [Enter/Esc] End edit   [p] Channel",
             " [s] Save settings   [c] Clear cache   [Tab] View   [a] Activity   [q] Quit",
         ]
     } else {
         vec![
-            " [Enter/i] Install   [t] Get templates   [g] Set global   [l] Set local",
+            if app
+                .selected()
+                .is_some_and(|id| app.builds.iter().any(|b| b.id == id))
+            {
+                " [Enter] Launch editor   [t] Get templates   [g] Set global   [l] Set local"
+            } else {
+                " [Enter/i] Install   [t] Get templates   [g] Set global   [l] Set local"
+            },
             " [v] Verify   [r] Register custom   [d] Delete   [f] Reload   [c] Clear cache",
             " [Tab] View   [↑/↓] Move   [Esc] Reset   [a] Toggle activity   [q] Quit",
         ]
