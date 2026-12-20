@@ -1,1 +1,45 @@
-/target
+# Cargo and cargo-dist outputs. Keep Cargo.lock under version control.
+/target/
+/artifacts/
+/dist-manifest.json
+/plan-dist-manifest.json
+**/*.rs.bk
+*.profraw
+*.profdata
+
+# Python release tooling
+__pycache__/
+*.py[cod]
+.venv/
+.pytest_cache/
+.ruff_cache/
+
+# Local gdvm runs and Godot editor caches
+.gdvm/
+/.godot-version
+.godot/
+
+# Local credentials and environment overrides
+.aws/
+.cargo/credentials
+.cargo/credentials.toml
+.env
+.env.*
+!.env.example
+!.env.sample
+!.env.template
+
+# Editor, OS and temporary files
+.idea/
+.vscode/*
+!.vscode/extensions.json
+!.vscode/launch.json
+!.vscode/tasks.json
+.DS_Store
+Thumbs.db
+Desktop.ini
+*.swp
+*.swo
+*~
+*.log
+*.tmp
