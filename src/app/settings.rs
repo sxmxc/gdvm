@@ -1,4 +1,7 @@
-use crate::core::paths::{Paths, Settings};
+use crate::core::{
+    github::Channel,
+    paths::{Paths, Settings, ThemeChoice},
+};
 use anyhow::{Context, Result};
 use ratcn::InputState;
 use std::path::PathBuf;
@@ -14,7 +17,8 @@ pub struct Form {
     pub fields: [InputState; 4],
     pub command: bool,
     pub status: String,
-    pub previews: bool,
+    pub channel: Channel,
+    pub theme: ThemeChoice,
 }
 
 impl Form {
@@ -34,7 +38,8 @@ impl Form {
             }),
             command: paths.settings.godot_command.is_some(),
             status: paths.command_status(),
-            previews: paths.settings.include_prereleases,
+            channel: paths.settings.channel,
+            theme: paths.settings.theme,
         }
     }
 
@@ -62,7 +67,8 @@ impl Form {
                 versions_dir: directory(0, paths.root.join("versions"))?,
                 cache_dir: directory(1, paths.root.join("cache"))?,
                 templates_dir: directory(2, paths.templates.clone())?,
-                include_prereleases: self.previews,
+                channel: self.channel,
+                theme: self.theme,
                 github_token: (!token.is_empty()).then(|| token.to_owned()),
             },
             self.command,

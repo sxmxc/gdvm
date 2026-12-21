@@ -10,7 +10,7 @@ use tokio::sync::mpsc::Sender;
 
 #[derive(Clone)]
 pub(super) enum Job {
-    Releases(bool),
+    Releases(github::Channel),
     Clear,
     Launch(String),
     Engine(String),
@@ -29,7 +29,7 @@ pub(super) enum Job {
 }
 
 pub(super) enum Outcome {
-    Releases(Vec<String>, Option<String>),
+    Releases(Vec<String>),
     Changed,
 }
 
@@ -57,32 +57,8 @@ impl Job {
                 // Reap the editor without tying its lifetime to the terminal UI.
                 std::thread::spawn(move || editor.wait());
             }
-            Self::Releases(pre) => {
-                let mut ids = vec![];
-                let mut warning = None;
-                for preview in [true, false] {
-                    if preview && !pre {
-                        continue;
-                    }
-                    let source = if preview { "godot-builds" } else { "godot" };
-                    let _ = tx
-                        .send(Progress::Stage(if preview {
-                            "Fetching beta, RC and dev builds"
-                        } else {
-                            "Fetching stable releases"
-                        }))
-                        .await;
-                    match github::available(&paths, preview).await {
-                        Ok(list) => ids.extend(list),
-                        Err(e) => warning = Some(format!("{source} unavailable · {e:#}")),
-                    }
-                }
-                if ids.is_empty()
-                    && let Some(error) = warning
-                {
-                    anyhow::bail!(error)
-                }
-                return Ok(Outcome::Releases(ids, warning));
+            Self::Releases(channel) => {
+                return Ok(Outcome::Releases(github::available(&paths, channel).await?));
             }
             Self::Engine(id) | Self::Templates(id) => {
                 installer::install(paths, id, templates, tx).await?

@@ -19,6 +19,50 @@ struct Config {
     #[serde(flatten)]
     settings: Settings,
 }
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub enum ThemeChoice {
+    #[default]
+    Terminal,
+    Nord,
+    Light,
+    #[serde(rename = "tokyo-night")]
+    TokyoNight,
+    Gruvbox,
+    Dracula,
+    #[serde(rename = "solarized-dark")]
+    SolarizedDark,
+    #[serde(rename = "solarized-light")]
+    SolarizedLight,
+}
+impl ThemeChoice {
+    pub const ALL: [Self; 8] = [
+        Self::Terminal,
+        Self::Nord,
+        Self::Light,
+        Self::TokyoNight,
+        Self::Gruvbox,
+        Self::Dracula,
+        Self::SolarizedDark,
+        Self::SolarizedLight,
+    ];
+    pub fn label(self) -> &'static str {
+        match self {
+            Self::Terminal => "Terminal",
+            Self::Nord => "Nord",
+            Self::Light => "Light",
+            Self::TokyoNight => "Tokyo Night",
+            Self::Gruvbox => "Gruvbox",
+            Self::Dracula => "Dracula",
+            Self::SolarizedDark => "Solarized Dark",
+            Self::SolarizedLight => "Solarized Light",
+        }
+    }
+    pub fn next(self) -> Self {
+        Self::ALL[(self as usize + 1) % Self::ALL.len()]
+    }
+}
+
 #[derive(Default, Clone, Deserialize, Serialize)]
 #[serde(default)]
 pub struct Settings {
@@ -26,7 +70,8 @@ pub struct Settings {
     pub versions_dir: Option<PathBuf>,
     pub cache_dir: Option<PathBuf>,
     pub templates_dir: Option<PathBuf>,
-    pub include_prereleases: bool,
+    pub channel: super::github::Channel,
+    pub theme: ThemeChoice,
     pub github_token: Option<String>,
 }
 

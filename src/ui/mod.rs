@@ -1,6 +1,7 @@
 mod builds;
 mod dialog;
 mod theme;
+use crate::core::paths::ThemeChoice;
 use crate::{
     app::{App, Modal, Msg, Page, settings::FIELDS},
     core::{github, installer::Progress},
@@ -14,16 +15,17 @@ use ratatui::{
     widgets::{Block, Padding, Paragraph, Wrap},
 };
 use ratcn::{
-    Button, Checkbox, Input, ProgressWidget, Tab, Tabs, ToastPosition, ToasterWidget,
+    Button, Checkbox, Cycle, Input, ProgressWidget, Tab, Tabs, ToastPosition, ToasterWidget,
     runtime::{DeclareCtx, Ratcn},
 };
-use theme::UI;
+use theme::Theme;
 use throbber_widgets_tui::{Throbber, ThrobberState};
 
-pub fn toast_fade(area: Rect) -> tachyonfx::Effect {
-    tachyonfx::fx::fade_to_fg(UI.controls.surface, 160)
+pub fn toast_fade(area: Rect, theme: ThemeChoice) -> tachyonfx::Effect {
+    let ui = Theme::new(theme);
+    tachyonfx::fx::fade_to_fg(ui.controls.border, 160)
         .with_area(toast_area(area))
-        .with_filter(tachyonfx::CellFilter::BgColor(UI.controls.surface))
+        .with_filter(tachyonfx::CellFilter::FgColor(ui.controls.primary))
 }
 
 pub fn toast_area(area: Rect) -> Rect {
@@ -42,18 +44,8 @@ fn size(n: u64) -> String {
     format!("{:.1} MiB", n as f64 / 1048576.)
 }
 fn activity(f: &mut Frame, app: &App, area: Rect, spinner: &mut ThrobberState) {
-    if area.height == 1 {
-        let line = app.activity.front().map_or("Ready", String::as_str);
-        f.render_widget(
-            Paragraph::new(Line::from(vec![
-                " [a] Activity  ".fg(UI.controls.primary),
-                line.into(),
-            ])),
-            area,
-        );
-        return;
-    }
-    let panel = UI.panel(
+    let ui = Theme::new(app.form.theme);
+    let panel = ui.panel(
         if app.log_offset.is_some() {
             "Activity · newest first · ↑/↓ scroll · Esc back"
         } else {
@@ -68,6 +60,7 @@ fn activity(f: &mut Frame, app: &App, area: Rect, spinner: &mut ThrobberState) {
     {
         let [title, detail] = Layout::vertical([Length(1), Min(0)]).areas(inner);
         match progress {
+            Progress::Releases => {}
             Progress::Hash(name, n, total) => {
                 f.render_stateful_widget(
                     Throbber::default().label(format!("SHA-512   {name}")),
@@ -76,14 +69,14 @@ fn activity(f: &mut Frame, app: &App, area: Rect, spinner: &mut ThrobberState) {
                 );
                 f.render_widget(
                     ProgressWidget::new((*n as f64 / (*total).max(1) as f64).min(1.))
-                        .themed(&UI.controls)
+                        .themed(&ui.controls)
                         .show_value(true),
                     detail,
                 );
             }
             Progress::Stage(stage) => {
                 f.render_stateful_widget(
-                    Throbber::default().label(app.operation.as_str().fg(UI.controls.primary)),
+                    Throbber::default().label(app.operation.as_str().fg(ui.controls.primary)),
                     title,
                     spinner,
                 );
@@ -101,10 +94,10 @@ fn activity(f: &mut Frame, app: &App, area: Rect, spinner: &mut ThrobberState) {
                     size(*total),
                     app.operation
                 );
-                f.render_widget(Paragraph::new(label.fg(UI.controls.primary)), title);
+                f.render_widget(Paragraph::new(label.fg(ui.controls.primary)), title);
                 f.render_widget(
                     ProgressWidget::new((*n as f64 / *total as f64).min(1.))
-                        .themed(&UI.controls)
+                        .themed(&ui.controls)
                         .show_value(true),
                     detail,
                 );
@@ -126,11 +119,11 @@ fn activity(f: &mut Frame, app: &App, area: Rect, spinner: &mut ThrobberState) {
         .skip(app.log_offset.unwrap_or(0))
         .map(|s| {
             let color = if s.starts_with("ERROR") {
-                UI.controls.destructive
+                ui.controls.destructive
             } else if s.starts_with("OK") {
-                UI.success
+                ui.success
             } else {
-                UI.controls.muted_foreground
+                ui.controls.muted_foreground
             };
             Line::from(s.as_str().fg(color))
         })
@@ -146,11 +139,12 @@ fn activity(f: &mut Frame, app: &App, area: Rect, spinner: &mut ThrobberState) {
 type Surface<'a> = DeclareCtx<'a, App, Msg>;
 
 fn action(ctx: &mut Surface<'_>, key: char, title: &'static str, rect: Rect, busy: bool) {
+    let ui = Theme::new(ctx.state().form.theme);
     ctx.component(
         title,
         Button::new(title)
             .ghost()
-            .style(move |_| UI.button(key))
+            .style(move |_| ui.button(key))
             .disabled(busy)
             .on_press(move || Msg::Action(key)),
         rect,
@@ -158,18 +152,25 @@ fn action(ctx: &mut Surface<'_>, key: char, title: &'static str, rect: Rect, bus
 }
 
 fn settings(ctx: &mut Surface<'_>, app: &App, area: Rect) {
-    let panel = UI.panel("Settings · ~/.gdvm/config.toml", false);
+    let ui = Theme::new(app.form.theme);
+    let panel = ui
+        .panel("Preferences", false)
+        .padding(Padding::horizontal(1));
     let inner = panel.inner(area);
     ctx.paint_widget(panel, area);
     let [
+        options,
+        _,
         fields,
-        channel,
+        _,
         command,
         description,
         status,
         notes,
         actions,
     ] = Layout::vertical([
+        Length(1),
+        Length(1),
         Length(6),
         Length(1),
         Length(1),
@@ -179,6 +180,21 @@ fn settings(ctx: &mut Surface<'_>, app: &App, area: Rect) {
         Length(1),
     ])
     .areas(inner);
+    let [channel, theme] = Layout::horizontal([Fill(1); 2]).areas(options);
+    ctx.component(
+        "channel",
+        Cycle::new(github::Channel::ALL.map(|c| format!("[p] Default channel: {}", c.label())))
+            .style(move |_| ui.cycle())
+            .selection(|a: &App| a.form.channel as usize, Msg::Channel),
+        channel,
+    );
+    ctx.component(
+        "theme",
+        Cycle::new(ThemeChoice::ALL.map(|t| format!("[t] Theme: {}", t.label())))
+            .style(move |_| ui.cycle())
+            .selection(|a: &App| a.form.theme as usize, Msg::Theme),
+        theme,
+    );
     for (i, id) in FIELDS.iter().copied().enumerate() {
         let rows = Layout::vertical([Length(3); 2]).split(fields);
         let cols = Layout::horizontal([Percentage(50); 2]).split(rows[i / 2]);
@@ -201,12 +217,6 @@ fn settings(ctx: &mut Surface<'_>, app: &App, area: Rect) {
         );
     }
     ctx.component(
-        "channel",
-        Checkbox::new("[p] Include beta, RC and dev releases by default")
-            .checked(|a: &App| a.form.previews, Msg::Previews),
-        channel,
-    );
-    ctx.component(
         "command",
         Checkbox::new("[g] Enable godot command").checked(|a: &App| a.form.command, Msg::Command),
         command,
@@ -214,7 +224,7 @@ fn settings(ctx: &mut Surface<'_>, app: &App, area: Rect) {
     ctx.paint_widget(
         Paragraph::new(
             "   Run godot in a terminal using the project pin or global default."
-                .fg(UI.controls.muted_foreground),
+                .fg(ui.controls.muted_foreground),
         ),
         description,
     );
@@ -228,7 +238,7 @@ fn settings(ctx: &mut Surface<'_>, app: &App, area: Rect) {
         &app.form.status
     };
     ctx.paint_widget(
-        Paragraph::new(format!("   Status: {state}").fg(UI.controls.primary)),
+        Paragraph::new(format!("   Status: {state}").fg(ui.controls.primary)),
         status,
     );
     if notes.height >= 2 {
@@ -236,84 +246,118 @@ fn settings(ctx: &mut Surface<'_>, app: &App, area: Rect) {
             Paragraph::new(vec![
                 Line::from(
                     " Clear a path to restore its default. Existing files stay in place."
-                        .fg(UI.controls.muted_foreground),
+                        .fg(ui.controls.muted_foreground),
                 ),
                 Line::from(
                     " Tokens are saved in config.toml. Use GITHUB_TOKEN to avoid storing one."
-                        .fg(UI.controls.muted_foreground),
+                        .fg(ui.controls.muted_foreground),
                 ),
             ]),
             notes,
         );
     }
-    let [save, clear] = Layout::horizontal([Ratio(1, 2); 2]).areas(actions);
+    let [save, cache, clear] = Layout::horizontal([Length(20), Min(0), Length(18)]).areas(actions);
+    ctx.paint_widget(
+        Paragraph::new(format!("Cache: {}", size(app.cache)))
+            .right_aligned()
+            .fg(ui.controls.muted_foreground),
+        cache,
+    );
     let busy = app.progress.is_some();
     action(ctx, 's', "[s] Save settings", save, busy);
     action(ctx, 'c', "[c] Clear cache", clear, busy);
 }
 
-fn header(f: &mut Frame, app: &App, area: Rect) -> Rect {
-    let block = UI.panel("", false).padding(Padding::horizontal(1));
-    let [upper, lower] = Layout::vertical([Length(1), Min(0)]).areas(block.inner(area));
-    f.render_widget(block, area);
-    let cache = format!("Cache: {} ", size(app.cache));
-    let [title, cache_area, button] =
-        Layout::horizontal([Min(0), Length(cache.len() as u16), Length(11)]).areas(upper);
+fn header(f: &mut Frame, app: &App, area: Rect) {
+    let ui = Theme::new(app.form.theme);
+    let mut context = vec![];
+    for (label, id) in [("Global", &app.global), ("Project", &app.local)] {
+        if let Some(id) = id {
+            context.push(format!("  {label} ").fg(ui.controls.muted_foreground));
+            context.push(id.as_str().fg(ui.controls.primary));
+        }
+    }
+    let context = Line::from(context);
+    let [title, versions] =
+        Layout::horizontal([Min(12), Length(context.width() as u16)]).areas(area);
     f.render_widget(
         Line::from(vec![
-            "GDVM  ".fg(UI.controls.primary).bold(),
+            "gdvm  ".fg(ui.controls.primary).bold(),
             app.paths
                 .display_path(&app.paths.cwd)
-                .fg(UI.controls.foreground),
+                .fg(ui.controls.foreground),
         ]),
         title,
     );
-    f.render_widget(cache.fg(UI.controls.muted_foreground), cache_area);
-    f.render_widget(
-        Line::from(vec![
-            "Global: ".fg(UI.controls.muted_foreground),
-            app.global
-                .as_deref()
-                .unwrap_or("none")
-                .fg(UI.controls.primary),
-            "    Local (.godot-version): ".fg(UI.controls.muted_foreground),
-            app.local.as_deref().unwrap_or("none").fg(UI.success),
-        ]),
-        lower,
-    );
-    button
+    f.render_widget(context.right_aligned(), versions);
 }
 
 fn browser(ctx: &mut Surface<'_>, app: &App, area: Rect, ids: &[&str]) {
-    let [filters, body] = Layout::vertical([Length(1), Min(0)]).areas(area);
-    let right_width = (body.width.saturating_mul(2) / 5)
-        .clamp(34, 56)
-        .min(body.width / 2);
-    let [left, right] = Layout::horizontal([Min(0), Length(right_width)]).areas(body);
+    let ui = Theme::new(app.form.theme);
     let available = app.page == Page::Available;
-    let channel = if !available {
-        ""
-    } else if app.previews {
-        "[p] Channel: All   "
-    } else {
-        "[p] Channel: Stable   "
-    };
-    ctx.paint_widget(
-        Paragraph::new(Line::from(vec![
-            format!(" {channel}").fg(UI.controls.warning),
-            format!("[m] Edition: {}   ", app.flavor.label()).fg(UI.controls.primary),
-            format!("[/] Search {}", app.filter).fg(UI.controls.muted_foreground),
-        ])),
-        filters,
-    );
-    let frame = UI.panel(
-        if available { "Releases" } else { "Editors" },
-        app.modal.is_none(),
-    );
-    let table = frame.inner(left);
-    ctx.paint_widget(frame, left);
+    if !available && app.builds.is_empty() {
+        let panel = ui.panel("Editors", false);
+        let welcome = panel.inner(area).centered(Length(36), Length(4));
+        ctx.paint_widget(panel, area);
+        let [heading, _, browse, custom] =
+            Layout::vertical([Length(1), Length(1), Length(1), Length(1)]).areas(welcome);
+        ctx.paint_widget(
+            Paragraph::new("No editors installed").centered().bold(),
+            heading,
+        );
+        ctx.component(
+            "builds",
+            Button::new("[Tab] Browse Godot releases")
+                .style(move |_| ui.button('i'))
+                .on_press(|| Msg::Tab(Page::Available)),
+            browse,
+        );
+        action(
+            ctx,
+            'r',
+            "[r] Register an existing editor",
+            custom,
+            app.progress.is_some(),
+        );
+        return;
+    }
+    let right_width = (area.width.saturating_mul(2) / 5)
+        .clamp(34, 56)
+        .min(area.width / 2);
+    let [left, right] = Layout::horizontal([Min(0), Length(right_width)])
+        .spacing(1)
+        .areas(area);
+    let list = ui.panel(if available { "Releases" } else { "Editors" }, false);
+    let [filters, table] = Layout::vertical([Length(2), Min(0)]).areas(list.inner(left));
+    ctx.paint_widget(list, left);
+    let mut spans = vec![Span::raw(" ")];
+    let gap = if filters.width < 46 { " " } else { "   " };
+    if available {
+        spans.push("p ".fg(ui.controls.primary).bold());
+        spans.push(format!("Channel: {}{gap}", app.channel.label()).fg(ui.controls.foreground));
+    }
+    spans.extend([
+        "m ".fg(ui.controls.primary).bold(),
+        format!(
+            "{}{gap}",
+            if app.flavor == crate::app::Flavor::All {
+                "All editions"
+            } else {
+                app.flavor.label()
+            }
+        )
+        .fg(ui.controls.foreground),
+        "/ ".fg(ui.controls.primary).bold(),
+        if app.filter.is_empty() {
+            "Search".fg(ui.controls.muted_foreground)
+        } else {
+            app.filter.clone().fg(ui.controls.primary)
+        },
+    ]);
+    ctx.paint_widget(Paragraph::new(Line::from(spans)), filters);
     ctx.component("builds", builds::Builds::default(), table);
-    let panel = UI
+
+    let panel = ui
         .panel("Build inspector", false)
         .padding(Padding::horizontal(1));
     let inner = panel.inner(right);
@@ -321,18 +365,14 @@ fn browser(ctx: &mut Surface<'_>, app: &App, area: Rect, ids: &[&str]) {
     let Some(&id) = ids.get(app.row) else {
         let message = if !app.filter.is_empty() || app.flavor != crate::app::Flavor::All {
             "No matches. Press Esc to reset the filters."
-        } else if available {
-            if app.progress.is_some() {
-                "Loading releases…"
-            } else {
-                "Press f to reload releases."
-            }
+        } else if app.progress.is_some() {
+            "Loading releases…"
         } else {
-            "Press Tab to browse releases, then Enter to install.\n\nPress r to register a custom build."
+            "No releases found. Press p to switch channels or f to reload."
         };
         ctx.paint_widget(
             Paragraph::new(message)
-                .fg(UI.controls.muted_foreground)
+                .fg(ui.controls.muted_foreground)
                 .wrap(Wrap { trim: false }),
             inner,
         );
@@ -342,6 +382,7 @@ fn browser(ctx: &mut Surface<'_>, app: &App, area: Rect, ids: &[&str]) {
 }
 
 fn inspector(ctx: &mut Surface<'_>, app: &App, id: &str, area: Rect) {
+    let ui = Theme::new(app.form.theme);
     let build = app.builds.iter().find(|b| b.id == id);
     let channel = github::channel(id);
     let edition = if id.ends_with("-mono") { ".NET" } else { "STD" };
@@ -354,7 +395,7 @@ fn inspector(ctx: &mut Surface<'_>, app: &App, id: &str, area: Rect) {
             Some(_) => "Checked on install",
             None => "On install",
         });
-    let label = |name: &str| format!("{name:<11}").fg(UI.controls.muted_foreground);
+    let label = |name: &str| format!("{name:<11}").fg(ui.controls.muted_foreground);
     let path = |path: &std::path::Path| {
         let mut value = app.paths.display_path(path);
         let width = area.width.saturating_sub(11) as usize;
@@ -368,7 +409,7 @@ fn inspector(ctx: &mut Surface<'_>, app: &App, id: &str, area: Rect) {
             }
             value = format!("…{tail}");
         }
-        value.fg(UI.controls.foreground)
+        value.fg(ui.controls.foreground)
     };
     let engine = build
         .map(|b| b.binary.clone())
@@ -379,26 +420,26 @@ fn inspector(ctx: &mut Surface<'_>, app: &App, id: &str, area: Rect) {
     let meta = vec![
         Line::from(vec![
             label("Version"),
-            id.to_string().fg(UI.controls.primary).bold(),
+            id.to_string().fg(ui.controls.primary).bold(),
         ]),
         Line::from(vec![
             label("Channel"),
-            channel.fg(builds::channel_color(channel)),
+            channel.fg(builds::channel_color(ui, channel)),
         ]),
         Line::from(vec![
             label("Edition"),
             edition.fg(if edition == ".NET" {
-                UI.mono
+                ui.mono
             } else {
-                UI.controls.foreground
+                ui.controls.foreground
             }),
         ]),
         Line::from(vec![
             label("SHA-512"),
             sha.to_owned().fg(match sha {
-                "Verified" => UI.success,
-                "Failed" => UI.controls.destructive,
-                _ => UI.controls.foreground,
+                "Verified" => ui.success,
+                "Failed" => ui.controls.destructive,
+                _ => ui.controls.foreground,
             }),
         ]),
         Line::from(vec![label("Engine"), path(&engine)]),
@@ -423,7 +464,7 @@ fn inspector(ctx: &mut Surface<'_>, app: &App, id: &str, area: Rect) {
     let [details, divider, grid] = Layout::vertical([Min(0), Length(1), Length(n)]).areas(area);
     ctx.paint_widget(Paragraph::new(meta), details);
     ctx.paint_widget(
-        Paragraph::new("─".repeat(divider.width as usize)).fg(UI.controls.border),
+        Paragraph::new("─".repeat(divider.width as usize)).fg(ui.controls.border),
         divider,
     );
     let columns = if buttons.len() == 1 { 1 } else { 2 };
@@ -434,53 +475,47 @@ fn inspector(ctx: &mut Surface<'_>, app: &App, id: &str, area: Rect) {
     }
 }
 
-const FOOTER_HEIGHT: u16 = 2;
-
+const FOOTER_HEIGHT: u16 = 1;
 fn footer(f: &mut Frame, app: &App, area: Rect) {
-    let hints = if let Some(modal) = app.modal {
-        if modal.confirmation() {
-            vec![" [←/→] Focus   [Enter] Select   [y] Confirm   [n/Esc] Cancel"]
-        } else {
-            vec![" [Tab/Shift+Tab] Next/Back   [←/→] Focus   [Enter] Submit   [Esc] Cancel"]
+    let ui = Theme::new(app.form.theme);
+    let hints: &[(&str, &str)] = match app.modal {
+        Some(Modal::Help) => &[("Esc", "Close")],
+        Some(m) if m.confirmation() => &[
+            ("y", "Confirm"),
+            ("n", "Cancel"),
+            ("←/→", "Focus"),
+            ("Enter", "Select"),
+        ],
+        Some(_) => &[
+            ("Tab", "Next"),
+            ("Shift+Tab", "Back"),
+            ("Enter", "Submit"),
+            ("Esc", "Cancel"),
+        ],
+        None if app.log_offset.is_some() => &[("↑↓", "Scroll"), ("Esc", "Back")],
+        None if app.page == Page::Settings => &[
+            ("↑↓", "Fields"),
+            ("Tab", "View"),
+            ("?", "Help"),
+            ("q", "Quit"),
+        ],
+        None if app.page == Page::Installed && app.builds.is_empty() => {
+            &[("?", "Help"), ("q", "Quit")]
         }
-    } else if app.page == Page::Settings && app.log_offset.is_none() {
-        vec![
-            " [↑/↓] Fields   [Enter/Esc] End edit   [p] Channel   [g] Command",
-            " [s] Save settings   [c] Clear cache   [Tab] View   [a] Activity   [q] Quit",
-        ]
-    } else if app.log_offset.is_some() {
-        vec![" [↑/↓] Scroll   [Esc] Back   [q] Quit"]
-    } else {
-        let action = if app.page == Page::Available {
-            " [↑/↓] Move   [PgUp/PgDn] Page   [f] Reload   [Esc] Reset filters"
-        } else {
-            " [↑/↓] Move   [PgUp/PgDn] Page   [r] Register custom   [Esc] Reset filters"
-        };
-        vec![
-            action,
-            " [Tab] Next view   [Shift+Tab] Previous   [a] Activity   [q] Quit",
-        ]
+        None => &[
+            ("↑↓", "Select"),
+            ("Tab", "View"),
+            ("a", "Activity"),
+            ("?", "Help"),
+            ("q", "Quit"),
+        ],
     };
-    f.render_widget(
-        Paragraph::new(
-            hints
-                .into_iter()
-                .map(|line| {
-                    let mut parts = vec![];
-                    for item in line.split_inclusive(']') {
-                        if let Some((text, key)) = item.split_once('[') {
-                            parts.push(text.fg(UI.controls.muted_foreground));
-                            parts.push(format!("[{key}").fg(UI.controls.primary));
-                        } else {
-                            parts.push(item.fg(UI.controls.muted_foreground));
-                        }
-                    }
-                    Line::from(parts)
-                })
-                .collect::<Vec<_>>(),
-        ),
-        area,
-    );
+    let mut spans = vec![];
+    for &(key, label) in hints {
+        spans.push(key.fg(ui.controls.primary).bold());
+        spans.push(format!(" {label}   ").fg(ui.controls.muted_foreground));
+    }
+    f.render_widget(Line::from(spans), area);
 }
 
 pub fn render(
@@ -490,56 +525,55 @@ pub fn render(
     spinner: &mut ThrobberState,
 ) {
     let area = f.area();
+    let ui = Theme::new(app.form.theme);
     f.render_widget(
         Block::default()
-            .fg(UI.controls.foreground)
-            .bg(UI.controls.background),
+            .fg(ui.controls.foreground)
+            .bg(ui.controls.background),
         area,
     );
-    let head_height = 4;
-    let log_height = if app.progress.is_some() { 4 } else { 1 };
-
+    let loading = matches!(app.progress, Some(Progress::Releases));
+    let log_height = if app.progress.is_some() && !loading {
+        4
+    } else {
+        0
+    };
     let [head, nav, body, log, foot] = Layout::vertical([
-        Length(head_height),
+        Length(1),
         Length(1),
         Min(0),
         Length(log_height),
         Length(FOOTER_HEIGHT),
     ])
     .areas(area);
-    let clear = header(f, app, head);
+    header(f, app, head);
     footer(f, app, foot);
     let ids = app.ids();
-    let count = app
-        .releases
-        .iter()
-        .filter(|id| app.previews || !github::preview(id))
-        .count();
+    let count = if loading {
+        "…".into()
+    } else {
+        app.releases.len().to_string()
+    };
     let tabs = [
         Tab::new(Page::Installed, format!("Installed ({})", app.builds.len())),
         Tab::new(Page::Available, format!("Available Releases ({count})")),
         Tab::new(Page::Settings, "Settings"),
     ];
     if app.log_offset.is_some() {
-        if app.progress.is_some() {
-            activity(f, app, body, spinner);
-            activity(f, app, log, spinner);
-        } else {
-            activity(f, app, body.union(log), spinner);
-        }
-    } else {
+        activity(f, app, body, spinner);
+    }
+    if log_height > 0 {
         activity(f, app, log, spinner);
     }
-    runtime.render(f, area, app, &UI.controls, |ctx| {
+    runtime.render(f, area, app, &ui.controls, |ctx| {
         ctx.component(
             "tabs",
             Tabs::new(tabs.clone())
-                .style(|_| UI.tabs())
+                .style(move |_| ui.tabs())
                 .selection(|a: &App| Some(a.page), Msg::Tab)
                 .item_focus(|a| Some(a.page), Msg::Tab),
             nav,
         );
-        action(ctx, 'c', "[c] Clear", clear, app.progress.is_some());
         if app.log_offset.is_none() {
             if app.page == Page::Settings {
                 settings(ctx, app, body)
@@ -559,7 +593,7 @@ pub fn render(
                 .toast_width(44)
                 .inset(0, 0)
                 .position(ToastPosition::BottomRight)
-                .style(UI.toast()),
+                .style(ui.toast()),
             toast_area(area),
         );
     }

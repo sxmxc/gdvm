@@ -58,8 +58,9 @@ Here the selected build is `4.5.1-stable-mono`. The `-mono` suffix identifies th
 | **↑** / **↓** | Select a row and update the inspector. You can also click a row or use the mouse wheel. |
 | **PgUp** / **PgDn** | Move one page at a time. |
 | **Home** / **End** | Jump to the first or last matching build. |
-| **p** | Include beta, release candidate, and development builds in Available Releases. |
+| **p** | Switch between Stable, RC (release candidate), and Beta. The tab count covers both editions of the selected channel. |
 | **Esc** | Dismiss a notification or clear the search and edition filters. |
+| **?** | Show keyboard shortcuts. Press **Esc** to return. |
 | **a** | Open recent activity and errors. Scroll with **↑** and **↓**, then press **Esc** to return. |
 
 If the release list fails to load, press **f** in **Available Releases** to try again.
@@ -97,9 +98,33 @@ In a dialog, **Tab** and **Shift+Tab** move between fields and buttons. **→** 
 
 ## Settings
 
-Press **Tab** until you reach **Settings**. Click a field or use **↑** and **↓** to edit it. Press **Enter** or **Esc** to leave the field, then **s** to save to `~/.gdvm/config.toml`.
+Open **Settings** with **Tab**. Press **p** to choose the channel gdvm opens on startup. The default is **Stable**.
+
+Click a field or use **↑** and **↓** to edit it. Press **Enter** or **Esc** to leave the field. Press **s** before switching views to save your preferences to `~/.gdvm/config.toml`.
 
 ![Settings with Enable godot command turned off and the default Linux directories](docs/screenshots/settings.png)
+
+### Themes
+
+In **Settings**, press **t** to preview each theme and **s** to save your choice. **Terminal** is the default and uses your terminal’s own colors. **Nord** has rounded corners. All other themes use square corners.
+
+Select a preview to see it at full size.
+
+| Terminal | Nord |
+| --- | --- |
+| [![Installed editors in the Terminal theme](docs/screenshots/themes/terminal.png)](docs/screenshots/themes/terminal.png) | [![Installed editors in the Nord theme](docs/screenshots/themes/nord.png)](docs/screenshots/themes/nord.png) |
+
+| Light | Tokyo Night |
+| --- | --- |
+| [![Installed editors in the Light theme](docs/screenshots/themes/light.png)](docs/screenshots/themes/light.png) | [![Installed editors in the Tokyo Night theme](docs/screenshots/themes/tokyo-night.png)](docs/screenshots/themes/tokyo-night.png) |
+
+| Gruvbox | Dracula |
+| --- | --- |
+| [![Installed editors in the Gruvbox theme](docs/screenshots/themes/gruvbox.png)](docs/screenshots/themes/gruvbox.png) | [![Installed editors in the Dracula theme](docs/screenshots/themes/dracula.png)](docs/screenshots/themes/dracula.png) |
+
+| Solarized Dark | Solarized Light |
+| --- | --- |
+| [![Installed editors in the Solarized Dark theme](docs/screenshots/themes/solarized-dark.png)](docs/screenshots/themes/solarized-dark.png) | [![Installed editors in the Solarized Light theme](docs/screenshots/themes/solarized-light.png)](docs/screenshots/themes/solarized-light.png) |
 
 ### Run Godot from a terminal
 

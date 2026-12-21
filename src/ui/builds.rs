@@ -1,4 +1,4 @@
-use super::{App, Msg, Surface, UI, github};
+use super::{App, Msg, Surface, Theme, github};
 use ratatui::{
     layout::{Constraint::*, Layout},
     style::{Color, Style, Stylize},
@@ -13,12 +13,11 @@ use ratcn::runtime::{
     ScopeOptions, ScrollDirection,
 };
 
-pub(super) fn channel_color(channel: &str) -> Color {
+pub(super) fn channel_color(ui: Theme, channel: &str) -> Color {
     match channel {
-        "STABLE" => UI.success,
-        "BETA" | "RC" => UI.controls.warning,
-        "DEV" => UI.mono,
-        _ => UI.controls.muted_foreground,
+        "STABLE" => ui.success,
+        "BETA" | "RC" => ui.controls.warning,
+        _ => ui.controls.muted_foreground,
     }
 }
 
@@ -38,7 +37,8 @@ impl Builds {
     }
 }
 
-fn row(app: &App, id: &str, width: u16, hovered: bool) -> Row<'static> {
+fn row(app: &App, id: &str, width: u16, hovered: bool, selected: bool) -> Row<'static> {
+    let ui = Theme::new(app.form.theme);
     let version = id.strip_suffix("-mono").unwrap_or(id);
     let channel = github::channel(id);
     let mono = version != id;
@@ -51,18 +51,18 @@ fn row(app: &App, id: &str, width: u16, hovered: bool) -> Row<'static> {
     if let Some(build) = app.builds.iter().find(|b| b.id == id) {
         let templates = app.template_ids.contains(id);
         let label = if build.custom { "CUSTOM" } else { "INSTALLED" };
-        status.push(Span::styled(label, UI.success));
+        status.push(Span::styled(label, ui.success));
         if width >= 18 {
             status.push(if templates {
-                "  TPL: OK".fg(UI.controls.primary)
+                "  TPL: OK".fg(ui.controls.primary)
             } else {
-                "  TPL: —".fg(UI.controls.muted_foreground)
+                "  TPL: —".fg(ui.controls.muted_foreground)
             });
         } else if templates && width >= 11 {
-            status.push(" ✓".fg(UI.controls.primary));
+            status.push(" ✓".fg(ui.controls.primary));
         }
     } else {
-        status.push("Available".fg(UI.controls.muted_foreground));
+        status.push("Available".fg(ui.controls.muted_foreground));
     }
     if active {
         let used: usize = status.iter().map(Span::width).sum();
@@ -72,25 +72,27 @@ fn row(app: &App, id: &str, width: u16, hovered: bool) -> Row<'static> {
             } else {
                 " ★"
             };
-            status.push(star.fg(UI.controls.primary));
+            status.push(star.fg(ui.controls.primary));
         }
     }
+    let mut name = Cell::from(version.to_owned());
+    if selected && ui.controls.background == Color::Reset {
+        name = name.bg(ui.selection).fg(ui.selected_text());
+    } else if active {
+        name = name.fg(ui.controls.primary);
+    }
     let row = Row::new([
-        Cell::from(version.to_owned()).fg(if active {
-            UI.controls.primary
-        } else {
-            UI.controls.foreground
-        }),
-        Cell::from(channel).fg(channel_color(channel)),
+        name,
+        Cell::from(channel).fg(channel_color(ui, channel)),
         Cell::from(if mono { ".NET" } else { "STD" }).fg(if mono {
-            UI.mono
+            ui.mono
         } else {
-            UI.controls.muted_foreground
+            ui.controls.muted_foreground
         }),
         Cell::from(Line::from(status)),
     ])
     .height(1);
-    if hovered { row.bg(UI.hover) } else { row }
+    if hovered { row.underlined() } else { row }
 }
 
 impl Component<App, Msg> for Builds {
@@ -108,27 +110,34 @@ impl Component<App, Msg> for Builds {
     fn paint(&mut self, ctx: &mut PaintCtx<'_, App>) {
         let [area, bar] = Layout::horizontal([Min(0), Length(1)]).areas(ctx.area());
         let app = ctx.state();
+        let ui = Theme::new(app.form.theme);
         let ids = app.ids();
         let hover = ctx
             .hover_position()
+            .filter(|p| area.contains(*p))
             .and_then(|p| p.y.checked_sub(area.y + 1))
             .map(|r| self.offset + r as usize);
         let status = area.width.saturating_sub(5 + 7 + 7 + 12).clamp(9, 20);
         let widths = [Min(6), Length(7), Length(7), Length(status)];
         let header = Row::new(["Version", "Channel", "Edition", "Status"])
-            .fg(UI.controls.muted_foreground)
+            .fg(ui.controls.muted_foreground)
             .bold();
         let rows = ids
             .iter()
             .enumerate()
             .skip(self.offset)
             .take(self.height)
-            .map(|(i, id)| row(app, id, status, hover == Some(i)));
+            .map(|(i, id)| row(app, id, status, hover == Some(i), app.row == i));
+        let highlight = if ui.controls.background == Color::Reset {
+            Style::new().bold()
+        } else {
+            Style::new().bg(ui.selection).bold()
+        };
         let table = Table::new(rows, widths)
             .header(header)
             .column_spacing(1)
-            .highlight_symbol("▶ ".fg(UI.controls.primary))
-            .row_highlight_style(Style::new().bg(UI.selection).bold());
+            .highlight_symbol("▶ ".fg(ui.controls.primary))
+            .row_highlight_style(highlight);
         let mut state = TableState::default()
             .with_selected((!ids.is_empty()).then_some(app.row.saturating_sub(self.offset)));
         ctx.with_buffer(area, |rect, buf| {
@@ -144,8 +153,8 @@ impl Component<App, Msg> for Builds {
                 .end_symbol(None)
                 .track_symbol(Some("│"))
                 .thumb_symbol("┃")
-                .track_style(UI.controls.border)
-                .thumb_style(UI.controls.primary);
+                .track_style(ui.controls.border)
+                .thumb_style(ui.controls.primary);
             ctx.with_buffer(track, |rect, buf| scrollbar.render(rect, buf, &mut scroll));
         }
     }

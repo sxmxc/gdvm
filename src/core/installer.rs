@@ -15,6 +15,7 @@ use tokio::{io::AsyncWriteExt, sync::mpsc::Sender, task::spawn_blocking};
 
 #[derive(Clone, Debug)]
 pub enum Progress {
+    Releases,
     Stage(&'static str),
     Bytes(u64, Option<u64>),
     Extract(u64, u64),

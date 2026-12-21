@@ -6,6 +6,29 @@ use std::{fs, time::Duration};
 
 const BUILDS: &str = "https://api.github.com/repos/godotengine/godot-builds/releases";
 
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub enum Channel {
+    #[default]
+    Stable,
+    Rc,
+    Beta,
+}
+
+impl Channel {
+    pub const ALL: [Self; 3] = [Self::Stable, Self::Rc, Self::Beta];
+    pub fn label(self) -> &'static str {
+        match self {
+            Self::Stable => "Stable",
+            Self::Rc => "RC",
+            Self::Beta => "Beta",
+        }
+    }
+    pub fn next(self) -> Self {
+        Self::ALL[(self as usize + 1) % Self::ALL.len()]
+    }
+}
+
 pub fn channel(id: &str) -> &'static str {
     let tag = id.strip_suffix("-mono").unwrap_or(id);
     match tag.rsplit_once('-').map(|(_, s)| s) {
@@ -85,8 +108,8 @@ pub async fn release(paths: &Paths, tag: &str) -> Result<Release> {
     ensure!(r.tag_name == tag, "Unexpected release tag");
     Ok(r)
 }
-pub async fn available(paths: &Paths, pre: bool) -> Result<Vec<String>> {
-    let (api, key) = if pre {
+pub async fn available(paths: &Paths, selected: Channel) -> Result<Vec<String>> {
+    let (api, key) = if selected != Channel::Stable {
         (BUILDS, "pre-releases")
     } else {
         (API, "releases")
@@ -94,7 +117,7 @@ pub async fn available(paths: &Paths, pre: bool) -> Result<Vec<String>> {
     let releases: Vec<Release> = fetch(paths, &format!("{api}?per_page=100"), key).await?;
     let mut ids = Vec::new();
     for r in releases {
-        if preview(&r.tag_name) != pre || channel(&r.tag_name) == "CUSTOM" {
+        if !channel(&r.tag_name).eq_ignore_ascii_case(selected.label()) {
             continue;
         }
         for id in [r.tag_name.clone(), format!("{}-mono", r.tag_name)] {

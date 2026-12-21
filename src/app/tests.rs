@@ -1,4 +1,5 @@
 use super::*;
+use crate::core::github;
 use ratatui::backend::TestBackend;
 #[test]
 fn navigate_and_filter() -> Result<()> {
@@ -112,17 +113,17 @@ fn edition_and_text_filters_combine() -> Result<()> {
         templates: tmp.path().join("tpl"),
         cwd: tmp.path().to_owned(),
     });
-    assert!(matches!(app.key(KeyCode::Tab), Some(Job::Releases(false))));
+    assert!(matches!(
+        app.key(KeyCode::Tab),
+        Some(Job::Releases(Channel::Stable))
+    ));
     app.finish(
-        Job::Releases(false),
-        Ok(Outcome::Releases(
-            vec![
-                "4.4-stable".into(),
-                "4.4-stable-mono".into(),
-                "4.5-stable-mono".into(),
-            ],
-            None,
-        )),
+        Job::Releases(Channel::Stable),
+        Ok(Outcome::Releases(vec![
+            "4.4-stable".into(),
+            "4.4-stable-mono".into(),
+            "4.5-stable-mono".into(),
+        ])),
     );
     app.key(KeyCode::Char('m'));
     assert_eq!(app.ids(), ["4.4-stable"]);
@@ -162,7 +163,8 @@ fn settings_round_trip_and_global_preservation() -> Result<()> {
         ));
     }
     app.update(Msg::Setting(3, InputState::new("sensitive-value")));
-    app.update(Msg::Previews(true));
+    app.key(KeyCode::Char('p'));
+    app.key(KeyCode::Char('t'));
     app.key(KeyCode::Char('s'));
     assert_eq!(app.paths.global()?.as_deref(), Some("4.4-stable"));
     app.paths.set_global(None)?;
@@ -170,7 +172,13 @@ fn settings_round_trip_and_global_preservation() -> Result<()> {
         app.paths.root.join("config.toml"),
     )?)?;
     assert_eq!(config["github_token"].as_str(), Some("sensitive-value"));
-    assert_eq!(config["include_prereleases"].as_bool(), Some(true));
+    assert_eq!(config["channel"].as_str(), Some("rc"));
+    assert_eq!(config["theme"].as_str(), Some("nord"));
+    let mut restored = app.paths.clone();
+    restored.settings = config.try_into()?;
+    let reopened = App::new(restored);
+    assert_eq!(reopened.channel, Channel::Rc);
+    assert_eq!(reopened.form.theme, ThemeChoice::Nord);
     assert_eq!(app.paths.versions(), values[0]);
     assert_eq!(app.paths.cache(), values[1]);
     assert_eq!(
@@ -182,38 +190,23 @@ fn settings_round_trip_and_global_preservation() -> Result<()> {
         .modals(|a| &a.modals);
     let mut terminal = Terminal::new(TestBackend::new(80, 24))?;
     for page in [Page::Settings, Page::Available, Page::Installed] {
-        app.releases = vec![
-            "4.8-dev1".into(),
-            "4.5-beta2-mono".into(),
-            "4.4-stable".into(),
-            "4.5-rc3".into(),
-        ];
+        app.releases = vec!["4.5-rc3".into()];
         app.update(Msg::Tab(page));
         app.progress = Some(Progress::Bytes(35, Some(100)));
         terminal.draw(|f| ui::render(f, &app, &mut runtime, &mut Default::default()))?;
         let b = terminal.backend().buffer();
         let screen: String = b.content.iter().map(|cell| cell.symbol()).collect();
         assert!(!screen.contains("sensitive-value"));
-        for text in [
-            "Global:",
-            "Local (.godot-version):",
-            "Cache:",
-            "Settings",
-            "Available Releases",
-            "[q] Quit",
-        ] {
+        for text in ["Settings", "Available Releases", "q Quit"] {
             assert!(screen.contains(text), "{text} missing on {page:?}");
         }
+        assert_eq!(screen.contains("Cache:"), page == Page::Settings);
+        if page == Page::Settings {
+            assert!(screen.contains("[t] Theme: Nord"));
+            assert!(screen.contains("[p] Default channel: RC"));
+        }
         if page == Page::Available {
-            for text in [
-                "[Enter/i]",
-                "[p] Channel",
-                "[m] Edition",
-                "[f] Reload",
-                "DEV",
-                "BETA",
-                "RC",
-            ] {
+            for text in ["[Enter/i]", "Channel: RC", "4.5-rc3", "All editions"] {
                 assert!(screen.contains(text), "{text}");
             }
         }
@@ -222,7 +215,7 @@ fn settings_round_trip_and_global_preservation() -> Result<()> {
 }
 
 #[tokio::test]
-async fn merge_stable_and_preview_sources() -> Result<()> {
+async fn release_channels_are_exclusive() -> Result<()> {
     use std::fs;
     let tmp = tempfile::tempdir_in("target")?;
     let paths = Paths {
@@ -246,17 +239,20 @@ async fn merge_stable_and_preview_sources() -> Result<()> {
         )?;
     }
     let mut app = App::new(paths.clone());
-    app.update(Msg::Tab(Page::Available));
-    let job = app.key(KeyCode::Char('p')).unwrap();
-    let (tx, _rx) = mpsc::channel(4);
-    let result = job.clone().run(paths, tx).await;
-    app.finish(job, result);
-    assert_eq!(
-        app.ids(),
-        ["4.5-rc1", "4.5-beta2", "4.5-dev1", "4.4-stable"]
-    );
-    app.key(KeyCode::Char('p'));
-    assert_eq!(app.ids(), ["4.4-stable"]);
+    let (tx, _rx) = mpsc::channel(8);
+    for (key, expected) in [
+        (KeyCode::Tab, "4.4-stable"),
+        (KeyCode::Char('p'), "4.5-rc1"),
+        (KeyCode::Char('p'), "4.5-beta2"),
+        (KeyCode::Char('p'), "4.4-stable"),
+    ] {
+        let job = app.key(key).unwrap();
+        app.begin(&job);
+        let result = job.clone().run(paths.clone(), tx.clone()).await;
+        app.finish(job, result);
+        assert_eq!(app.ids(), [expected]);
+        assert!(app.toasts.is_empty());
+    }
     Ok(())
 }
 
@@ -398,6 +394,43 @@ fn modal_focus_and_confirmation_keys() -> Result<()> {
 }
 
 #[test]
+fn terminal_theme_uses_the_full_viewport_and_previews_are_temporary() -> Result<()> {
+    let tmp = tempfile::tempdir_in("target")?;
+    let mut app = App::new(Paths {
+        settings: Default::default(),
+        root: tmp.path().join("gdvm"),
+        templates: tmp.path().join("templates"),
+        cwd: tmp.path().to_owned(),
+    });
+    let mut runtime = test_runtime();
+    let mut terminal = Terminal::new(TestBackend::new(80, 24))?;
+    for choice in ThemeChoice::ALL {
+        app.update(Msg::Tab(Page::Settings));
+        app.update(Msg::Theme(choice as usize));
+        terminal.draw(|f| ui::render(f, &app, &mut runtime, &mut Default::default()))?;
+        let b = terminal.backend().buffer();
+        assert_eq!(b[(0, 0)].symbol(), "g");
+        assert_eq!(
+            b[(0, 2)].bg == ratatui::style::Color::Reset,
+            choice == ThemeChoice::Terminal
+        );
+        assert_eq!(
+            b.content.iter().any(|cell| cell.symbol() == "╭"),
+            choice == ThemeChoice::Nord
+        );
+        app.update(Msg::Tab(Page::Installed));
+        assert_eq!(app.form.theme, ThemeChoice::Terminal);
+    }
+    app.key(KeyCode::Char('?'));
+    assert!(
+        render_test(&app, &mut runtime, 80)
+            .iter()
+            .any(|line| line.contains("Keyboard shortcuts"))
+    );
+    Ok(())
+}
+
+#[test]
 fn release_rows_scroll_and_toasts_leave_the_inspector_visible() -> Result<()> {
     let tmp = tempfile::tempdir_in("target")?;
     let mut app = App::new(Paths {
@@ -411,6 +444,9 @@ fn release_rows_scroll_and_toasts_leave_the_inspector_visible() -> Result<()> {
     let mut runtime = test_runtime();
     for width in [80, 108, 140] {
         let lines = render_test(&app, &mut runtime, width);
+        assert!(lines[2].starts_with("┌ Releases "));
+        assert!(lines[2].contains("┐ ┌ Build inspector "));
+        assert!(lines[3].contains("/ Search"));
         let top = lines
             .iter()
             .position(|s| s.contains("▶ 4.0-stable"))
@@ -442,7 +478,46 @@ fn release_rows_scroll_and_toasts_leave_the_inspector_visible() -> Result<()> {
             .iter()
             .any(|s| s.contains("Test notification") && s.contains("│"))
     );
-    assert!(screen[23].contains("[q] Quit"));
+    assert!(screen[23].contains("q Quit"));
+    Ok(())
+}
+
+#[test]
+fn hover_leaves_the_row_when_the_pointer_enters_the_inspector() -> Result<()> {
+    use event::{KeyModifiers, MouseEvent, MouseEventKind};
+    use ratatui::style::Modifier;
+    let tmp = tempfile::tempdir_in("target")?;
+    let mut app = App::new(Paths {
+        settings: Default::default(),
+        root: tmp.path().join("gdvm"),
+        templates: tmp.path().join("templates"),
+        cwd: tmp.path().to_owned(),
+    });
+    app.releases = vec!["4.5-stable".into(), "4.4-stable".into()];
+    app.update(Msg::Tab(Page::Available));
+    let mut runtime = test_runtime();
+    let lines = render_test(&app, &mut runtime, 108);
+    let row = lines.iter().position(|s| s.contains("4.4-stable")).unwrap() as u16;
+    let mut terminal = Terminal::new(TestBackend::new(108, 24))?;
+    for (column, hovered) in [(5, true), (85, false), (5, true)] {
+        runtime.handle_event(
+            CtEvent::Mouse(MouseEvent {
+                kind: MouseEventKind::Moved,
+                column,
+                row,
+                modifiers: KeyModifiers::NONE,
+            }),
+            &app,
+        );
+        terminal.draw(|f| ui::render(f, &app, &mut runtime, &mut Default::default()))?;
+        let cell = &terminal.backend().buffer()[(5, row)];
+        assert_eq!(
+            cell.modifier.contains(Modifier::UNDERLINED),
+            hovered,
+            "column {column}"
+        );
+        assert_eq!(app.row, 0);
+    }
     Ok(())
 }
 

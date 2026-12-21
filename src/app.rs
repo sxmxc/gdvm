@@ -3,7 +3,12 @@ pub mod settings;
 use job::{Job, Outcome};
 
 use crate::{
-    core::{Build, github, installer::Progress, paths::Paths},
+    core::{
+        Build,
+        github::Channel,
+        installer::Progress,
+        paths::{Paths, ThemeChoice},
+    },
     ui,
 };
 use anyhow::Result;
@@ -69,6 +74,7 @@ impl Flavor {
 
 #[derive(Copy, Clone, PartialEq)]
 pub enum Modal {
+    Help,
     Register,
     Clear,
     Delete,
@@ -86,7 +92,8 @@ pub enum Msg {
     Tab(Page),
     Action(char),
     Setting(usize, InputState),
-    Previews(bool),
+    Channel(usize),
+    Theme(usize),
     Command(bool),
     Move(usize, usize),
     Edit(usize, InputState),
@@ -98,7 +105,7 @@ pub struct App {
     pub builds: Vec<Build>,
     pub releases: Vec<String>,
     pub page: Page,
-    pub previews: bool,
+    pub channel: Channel,
     pub form: settings::Form,
     pub row: usize,
     pub scroll: usize,
@@ -126,7 +133,7 @@ impl App {
         let command = paths.maintain_command();
         let mut app = Self {
             form: settings::Form::new(&paths),
-            previews: paths.settings.include_prereleases,
+            channel: paths.settings.channel,
             paths,
             builds: vec![],
             releases: vec![],
@@ -215,8 +222,7 @@ impl App {
             self.builds.iter().map(|b| b.id.as_str()).collect()
         };
         ids.retain(|id| {
-            (self.page != Page::Available || self.previews || !github::preview(id))
-                && id.contains(&self.filter)
+            id.contains(&self.filter)
                 && match self.flavor {
                     Flavor::All => true,
                     Flavor::Standard => !id.ends_with("-mono"),
@@ -261,11 +267,18 @@ impl App {
     fn begin(&mut self, job: &Job) {
         self.toasts = Default::default();
         self.operation = job.label();
-        self.log(format!("…  {}", self.operation));
-        self.progress = Some(Progress::Stage("Starting"));
+        self.progress = Some(if matches!(job, Job::Releases(_)) {
+            Progress::Releases
+        } else {
+            self.log(format!("…  {}", self.operation));
+            Progress::Stage("Starting")
+        });
     }
     fn finish(&mut self, job: Job, result: Result<Outcome>) {
         self.progress = None;
+        if matches!(job, Job::Releases(channel) if channel != self.channel) {
+            return;
+        }
         if let Job::Verify(id) = &job {
             self.checks.insert(
                 id.clone(),
@@ -276,12 +289,10 @@ impl App {
             Err(e) => self.report(format!("{} · {e:#}", job.label()), true),
             Ok(outcome) => {
                 let message = match outcome {
-                    Outcome::Releases(ids, warning) => {
-                        if let Some(error) = warning {
-                            self.log(format!("ERROR  {error}"))
-                        }
+                    Outcome::Releases(ids) => {
                         self.releases = ids;
-                        format!("{} release builds available", self.releases.len())
+                        self.row = self.row.min(self.ids().len().saturating_sub(1));
+                        return;
                     }
                     Outcome::Changed => match &job {
                         Job::Launch(id) => format!("Started {id}"),
@@ -313,6 +324,9 @@ impl App {
             Msg::Focus(f) => self.focus = f,
             Msg::Tab(tab) => {
                 self.effects = EffectManager::default();
+                if self.page == Page::Settings && tab != Page::Settings {
+                    self.form.theme = self.paths.settings.theme;
+                }
                 self.page = tab;
                 self.focus = if tab == Page::Settings {
                     FocusState::intent(["channel"])
@@ -324,12 +338,8 @@ impl App {
                 if tab == Page::Installed {
                     self.select_preferred();
                 }
-                if tab == Page::Available
-                    && self.progress.is_none()
-                    && (self.releases.is_empty()
-                        || (self.previews && !self.releases.iter().any(|id| github::preview(id))))
-                {
-                    return Some(Job::Releases(self.previews));
+                if tab == Page::Available && self.progress.is_none() && self.releases.is_empty() {
+                    return Some(Job::Releases(self.channel));
                 }
             }
             Msg::Action(key) => {
@@ -340,7 +350,8 @@ impl App {
             }
             Msg::Setting(i, value) => self.form.fields[i] = value,
             Msg::Command(value) => self.form.command = value,
-            Msg::Previews(value) => self.form.previews = value,
+            Msg::Channel(i) => self.form.channel = Channel::ALL[i],
+            Msg::Theme(i) => self.form.theme = ThemeChoice::ALL[i],
             Msg::Move(i, offset) => {
                 self.row = i;
                 self.scroll = offset;
@@ -362,6 +373,7 @@ impl App {
                 self.close();
                 let field = |i: usize| self.inputs[i].value().trim().to_owned();
                 match modal {
+                    Modal::Help => (),
                     Modal::Conflict => self.save_settings(),
                     Modal::Clear => return Some(Job::Clear),
                     Modal::Delete => {
@@ -388,7 +400,7 @@ impl App {
         let changed = self.form.command != self.paths.settings.godot_command.is_some();
         match self.form.save(&mut self.paths) {
             Ok(()) => {
-                self.previews = self.form.previews;
+                self.channel = self.form.channel;
                 self.form = settings::Form::new(&self.paths);
                 self.releases.clear();
                 self.checks.clear();
@@ -412,6 +424,10 @@ impl App {
                     self.page.next(matches!(key, KeyCode::Right | KeyCode::Tab)),
                 ));
             }
+            KeyCode::Char('?') => {
+                self.open(Modal::Help);
+                return None;
+            }
             KeyCode::Char('c') if self.progress.is_none() => {
                 self.open(Modal::Clear);
                 return None;
@@ -434,22 +450,21 @@ impl App {
                         }
                     }
                     KeyCode::Char('g') => self.form.command = !self.form.command,
-                    KeyCode::Char('p') => self.form.previews = !self.form.previews,
+                    KeyCode::Char('p') => self.form.channel = self.form.channel.next(),
+                    KeyCode::Char('t') => self.form.theme = self.form.theme.next(),
                     _ => {}
                 }
                 return None;
             }
             KeyCode::Char('p') if self.page == Page::Available => {
-                self.previews = !self.previews;
+                self.channel = self.channel.next();
+                self.releases.clear();
                 self.row = 0;
                 self.scroll = 0;
-                if self.previews
-                    && self.progress.is_none()
-                    && !self.releases.iter().any(|id| github::preview(id))
-                {
-                    return Some(Job::Releases(true));
-                }
-                return None;
+                return self
+                    .progress
+                    .is_none()
+                    .then_some(Job::Releases(self.channel));
             }
             KeyCode::Char('/') => {
                 self.open(Modal::Filter);
@@ -471,7 +486,7 @@ impl App {
             return None;
         }
         if key == KeyCode::Char('f') && self.page == Page::Available {
-            return Some(Job::Releases(self.previews));
+            return Some(Job::Releases(self.channel));
         }
         if key == KeyCode::Char('r') {
             self.open(Modal::Register);
@@ -572,17 +587,16 @@ pub async fn start(paths: Paths) -> Result<()> {
             let result = handle.await.unwrap_or_else(|e| Err(e.into()));
             while rx.try_recv().is_ok() {}
             let fetched = match &job {
-                Job::Releases(pre) => Some(*pre),
+                Job::Releases(channel) => Some(*channel),
                 _ => None,
             };
             app.finish(job, result);
             // A tab change or a channel toggle may have arrived while this job ran.
-            let needs_list = fetched.is_none() && app.releases.is_empty();
-            let needs_previews = app.previews
-                && fetched != Some(true)
-                && !app.releases.iter().any(|id| github::preview(id));
-            if app.page == Page::Available && (needs_list || needs_previews) {
-                let next = Job::Releases(app.previews);
+            if app.page == Page::Available
+                && app.releases.is_empty()
+                && fetched != Some(app.channel)
+            {
+                let next = Job::Releases(app.channel);
                 app.begin(&next);
                 let handle = tokio::spawn(next.clone().run(app.paths.clone(), tx.clone()));
                 task = Some((next, handle));
@@ -613,7 +627,7 @@ pub async fn start(paths: Paths) -> Result<()> {
                     .time_until_next_expiry(now)
                     .is_some_and(|d| d <= Duration::from_millis(160))
             {
-                app.effects.add_effect(ui::toast_fade(area));
+                app.effects.add_effect(ui::toast_fade(area, app.form.theme));
                 fading = true;
             }
             app.effects
@@ -659,12 +673,13 @@ pub async fn start(paths: Paths) -> Result<()> {
             && app.modal.is_none()
         {
             if app.page == Page::Settings && matches!(k.code, KeyCode::Up | KeyCode::Down) {
-                let mut fields = settings::FIELDS.to_vec();
-                fields.extend(["channel", "command"]);
+                let mut fields = vec!["channel", "theme"];
+                fields.extend(settings::FIELDS);
+                fields.push("command");
                 let at = fields
                     .iter()
                     .position(|id| app.focus.contains_path([*id]))
-                    .unwrap_or(4);
+                    .unwrap_or(0);
                 let i = if k.code == KeyCode::Down {
                     (at + 1) % fields.len()
                 } else {
