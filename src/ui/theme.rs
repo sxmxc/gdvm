@@ -2,7 +2,7 @@ use ratatui::{
     style::{Color, Stylize},
     widgets::{Block, BorderType},
 };
-use ratcn::{BorderStyle, ButtonStyle, ButtonVariant, CycleStyle, TabsStyle, ToasterStyle};
+use ratcn::{ButtonStyle, ButtonVariant, CycleStyle, TabsStyle};
 
 use crate::core::paths::ThemeChoice;
 use Color::{Reset, Rgb};
@@ -138,7 +138,7 @@ impl Theme {
         }
     }
 
-    pub fn panel(&self, title: &'static str, focused: bool) -> Block<'static> {
+    pub fn panel(&self, title: &str, focused: bool) -> Block<'static> {
         let border = if focused {
             self.controls.ring
         } else {
@@ -202,16 +202,5 @@ impl Theme {
         tabs.selected_hovered_background = self.selection;
         tabs.selected_hovered_foreground = self.selected_text();
         tabs
-    }
-
-    pub fn toast(&self) -> ToasterStyle {
-        let mut style = ToasterStyle::from_theme(&self.controls);
-        style.border_style = if self.rounded {
-            BorderStyle::Rounded
-        } else {
-            BorderStyle::Single
-        };
-        style.success = self.success;
-        style
     }
 }

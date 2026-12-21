@@ -121,6 +121,67 @@ fn optional(path: &Path) -> Result<Option<String>> {
         Err(e) => Err(e).with_context(|| path.display().to_string()),
     }
 }
+#[derive(Debug)]
+pub struct DirectoryField(pub usize);
+impl std::fmt::Display for DirectoryField {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(
+            f,
+            "Invalid {} directory",
+            ["versions", "cache", "templates"][self.0]
+        )
+    }
+}
+
+fn validate_directory(path: &Path) -> Result<()> {
+    ensure!(path.is_absolute(), "Use an absolute path or ~/");
+    for parent in path.ancestors() {
+        if parent.try_exists()? {
+            ensure!(parent.is_dir(), "Expected a directory");
+            break;
+        }
+    }
+    Ok(())
+}
+
+pub fn free_space(path: &Path) -> Result<u64> {
+    let dir = path
+        .ancestors()
+        .find(|p| p.is_dir())
+        .context("Cannot find destination volume")?;
+    #[cfg(unix)]
+    {
+        let stats = rustix::fs::statvfs(dir)?;
+        Ok(stats.f_bavail * stats.f_frsize)
+    }
+    #[cfg(windows)]
+    {
+        use std::os::windows::ffi::OsStrExt;
+        use windows_sys::Win32::Storage::FileSystem::GetDiskFreeSpaceExW;
+        let path: Vec<_> = dir.as_os_str().encode_wide().chain([0]).collect();
+        let mut free = 0;
+        // SAFETY: path is NUL-terminated and the only requested output points to a live u64.
+        if unsafe {
+            GetDiskFreeSpaceExW(
+                path.as_ptr(),
+                &mut free,
+                std::ptr::null_mut(),
+                std::ptr::null_mut(),
+            )
+        } == 0
+        {
+            return Err(std::io::Error::last_os_error().into());
+        }
+        Ok(free)
+    }
+}
+
+#[derive(Default)]
+pub struct PinReferences {
+    pub files: Vec<PathBuf>,
+    pub incomplete: bool,
+}
+
 impl Paths {
     pub fn new() -> Result<Self> {
         let root = dirs::home_dir()
@@ -169,23 +230,17 @@ impl Paths {
             .unwrap_or(&self.templates)
     }
     pub fn save_settings(&mut self, mut settings: Settings, enabled: bool) -> Result<()> {
-        for path in [
+        for (index, path) in [
             &settings.versions_dir,
             &settings.cache_dir,
             &settings.templates_dir,
         ]
         .into_iter()
-        .flatten()
+        .enumerate()
         {
-            ensure!(
-                path.is_absolute(),
-                "Enter absolute paths or use ~/ for your home"
-            );
-            ensure!(
-                !path.try_exists()? || path.is_dir(),
-                "Expected a directory at {}",
-                path.display()
-            );
+            if let Some(path) = path {
+                validate_directory(path).context(DirectoryField(index))?;
+            }
         }
         let default = self.global()?;
         self.configure_command(enabled, |command| {
@@ -220,6 +275,12 @@ impl Paths {
         }
         Ok(files)
     }
+    pub fn cache_size(&self) -> Result<u64> {
+        self.archives()?
+            .iter()
+            .map(|p| Ok(p.metadata()?.len()))
+            .sum()
+    }
     pub fn clear_downloads(&self) -> Result<()> {
         for path in self.archives()? {
             fs::remove_file(path)?;
@@ -236,14 +297,72 @@ impl Paths {
         Ok(config(&self.root)?.default)
     }
     pub fn local(&self) -> Result<Option<String>> {
+        Ok(self.project_pin()?.map(|(_, id)| id))
+    }
+    pub fn project_pin(&self) -> Result<Option<(PathBuf, String)>> {
         for dir in self.cwd.ancestors() {
             if let Some(s) = optional(&dir.join(".godot-version"))? {
                 let id = s.trim();
                 validate(id)?;
-                return Ok(Some(id.to_owned()));
+                return Ok(Some((dir.to_owned(), id.to_owned())));
             }
         }
         Ok(None)
+    }
+    // Check inherited pins, including shadowed ones, and nested projects.
+    // Skip directory symlinks and never claim the tree is clear after an I/O error.
+    pub fn references(&self, id: &str, cancelled: impl Fn() -> bool) -> PinReferences {
+        let mut refs = PinReferences::default();
+        let mut check = |path: PathBuf| match optional(&path) {
+            Ok(Some(raw)) if self.resolve_id(raw.trim()) == id => refs.files.push(path),
+            Err(_) => refs.incomplete = true,
+            _ => (),
+        };
+        for dir in self.cwd.ancestors().skip(1) {
+            check(dir.join(".godot-version"));
+        }
+        let mut stack = vec![self.cwd.clone()];
+        let mut unreadable = false;
+        while let Some(dir) = stack.pop() {
+            if cancelled() {
+                break;
+            }
+            let Ok(entries) = dir.read_dir() else {
+                unreadable = true;
+                continue;
+            };
+            for entry in entries {
+                if cancelled() {
+                    break;
+                }
+                let Ok(entry) = entry else {
+                    unreadable = true;
+                    continue;
+                };
+                let Ok(kind) = entry.file_type() else {
+                    unreadable = true;
+                    continue;
+                };
+                if kind.is_dir() {
+                    stack.push(entry.path());
+                } else if entry.file_name() == ".godot-version" {
+                    if entry.path().is_file() {
+                        check(entry.path());
+                    } else {
+                        unreadable = true;
+                    }
+                }
+            }
+        }
+        refs.incomplete |= unreadable;
+        refs
+    }
+    pub fn resolve_id(&self, raw: &str) -> String {
+        if validate(raw).is_ok() && self.versions().join(raw).exists() {
+            raw.to_owned()
+        } else {
+            normalize(raw)
+        }
     }
     pub fn set_global(&self, default: Option<String>) -> Result<()> {
         let mut cfg = config(&self.root)?;

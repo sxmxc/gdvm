@@ -6,7 +6,7 @@ use crate::{
     app::{App, Modal, Msg, Page, settings::FIELDS},
     core::{github, installer::Progress},
 };
-use dialog::{Dialog, Field};
+use dialog::Dialog;
 use ratatui::{
     Frame,
     layout::{Constraint::*, Layout, Rect},
@@ -15,48 +15,105 @@ use ratatui::{
     widgets::{Block, Padding, Paragraph, Wrap},
 };
 use ratcn::{
-    Button, Checkbox, Cycle, Input, ProgressWidget, Tab, Tabs, ToastPosition, ToasterWidget,
+    Button, Checkbox, Cycle, Input, ProgressWidget, Tab, Tabs,
     runtime::{DeclareCtx, Ratcn},
 };
 use theme::Theme;
 use throbber_widgets_tui::{Throbber, ThrobberState};
 
-pub fn toast_fade(area: Rect, theme: ThemeChoice) -> tachyonfx::Effect {
-    let ui = Theme::new(theme);
-    tachyonfx::fx::fade_to_fg(ui.controls.border, 160)
-        .with_area(toast_area(area))
-        .with_filter(tachyonfx::CellFilter::FgColor(ui.controls.primary))
-}
-
-pub fn toast_area(area: Rect) -> Rect {
-    let foot = FOOTER_HEIGHT;
-    let height = area.height.saturating_sub(foot + 8).min(5);
-    let width = area.width.min(44);
-    Rect::new(
-        area.right() - width,
-        area.bottom().saturating_sub(foot + height),
-        width,
-        height,
-    )
-}
-
 fn size(n: u64) -> String {
-    format!("{:.1} MiB", n as f64 / 1048576.)
+    if n >= 1 << 30 {
+        format!("{:.2} GiB", n as f64 / 1073741824.)
+    } else {
+        format!("{:.1} MiB", n as f64 / 1048576.)
+    }
 }
+
+// Allocate the leaf first and keep a recognizable prefix wherever possible.
+fn middle(value: &str, width: usize) -> String {
+    if Span::raw(value).width() <= width {
+        return value.to_owned();
+    }
+    if width <= 1 {
+        return "…".repeat(width);
+    }
+    let leaf = value.rsplit(['/', '\\']).next().unwrap_or_default();
+    let tail = if leaf == value {
+        width / 2
+    } else {
+        (Span::raw(leaf).width() + 1).max(width / 2).min(width - 1)
+    };
+    let mut suffix = String::new();
+    let mut used = 0;
+    for ch in value.chars().rev() {
+        let w = Span::raw(ch.to_string()).width();
+        if used + w > tail {
+            break;
+        }
+        suffix.insert(0, ch);
+        used += w;
+    }
+    let mut prefix = String::new();
+    for ch in value.chars() {
+        let w = Span::raw(ch.to_string()).width();
+        if used + w >= width {
+            break;
+        }
+        prefix.push(ch);
+        used += w;
+    }
+    format!("{prefix}…{suffix}")
+}
+
+// Wrap from the right to keep a path's last components together. Do not
+// normalize whitespace or insert spaces in long paths.
+fn wrap_lines(text: &str, width: usize) -> Vec<String> {
+    let mut lines = vec![];
+    for line in text.lines() {
+        let start = lines.len();
+        let mut rest = line;
+        while Span::raw(rest).width() > width && width > 0 {
+            let mut used = 0;
+            let mut split = rest.len();
+            let mut boundary = None;
+            for (i, ch) in rest.char_indices().rev() {
+                used += Span::raw(ch.to_string()).width();
+                if used > width {
+                    break;
+                }
+                split = i;
+                if matches!(ch, '/' | '\\' | ' ') {
+                    boundary = Some(i + 1);
+                }
+            }
+            let at = boundary.filter(|&i| i < rest.len()).unwrap_or(split);
+            if at == rest.len() {
+                break;
+            }
+            lines.push(rest[at..].to_owned());
+            rest = &rest[..at];
+        }
+        lines.push(rest.to_owned());
+        lines[start..].reverse();
+    }
+    lines
+}
+
 fn activity(f: &mut Frame, app: &App, area: Rect, spinner: &mut ThrobberState) {
-    let ui = Theme::new(app.form.theme);
+    let ui = Theme::new(app.theme());
+    let progress_box = app.progress.is_some() && area.height == 4;
     let panel = ui.panel(
-        if app.log_offset.is_some() {
-            "Activity · newest first · ↑/↓ scroll · Esc back"
+        if progress_box {
+            &app.operation
         } else {
-            "Activity  [a]"
+            "Activity · newest first · ↑/↓ scroll · Esc back"
         },
         false,
     );
     let inner = panel.inner(area);
     f.render_widget(panel, area);
     if let Some(progress) = &app.progress
-        && area.height == 4
+        && progress_box
     {
         let [title, detail] = Layout::vertical([Length(1), Min(0)]).areas(inner);
         match progress {
@@ -76,11 +133,10 @@ fn activity(f: &mut Frame, app: &App, area: Rect, spinner: &mut ThrobberState) {
             }
             Progress::Stage(stage) => {
                 f.render_stateful_widget(
-                    Throbber::default().label(app.operation.as_str().fg(ui.controls.primary)),
+                    Throbber::default().label(stage.fg(ui.controls.primary)),
                     title,
                     spinner,
                 );
-                f.render_widget(Paragraph::new(*stage), detail);
             }
             Progress::Bytes(n, Some(total)) | Progress::Extract(n, total) if *total > 0 => {
                 let phase = if matches!(progress, Progress::Extract(..)) {
@@ -88,12 +144,7 @@ fn activity(f: &mut Frame, app: &App, area: Rect, spinner: &mut ThrobberState) {
                 } else {
                     "Download + SHA-512"
                 };
-                let label = format!(
-                    "{phase}   {} / {}   ·   {}",
-                    size(*n),
-                    size(*total),
-                    app.operation
-                );
+                let label = format!("{phase}   {} / {}", size(*n), size(*total),);
                 f.render_widget(Paragraph::new(label.fg(ui.controls.primary)), title);
                 f.render_widget(
                     ProgressWidget::new((*n as f64 / *total as f64).min(1.))
@@ -103,11 +154,7 @@ fn activity(f: &mut Frame, app: &App, area: Rect, spinner: &mut ThrobberState) {
                 );
             }
             Progress::Bytes(n, _) | Progress::Extract(n, _) => {
-                f.render_stateful_widget(
-                    Throbber::default().label(app.operation.as_str()),
-                    title,
-                    spinner,
-                );
+                f.render_stateful_widget(Throbber::default().label("Downloading…"), title, spinner);
                 f.render_widget(Paragraph::new(format!("{} downloaded", size(*n))), detail);
             }
         }
@@ -138,49 +185,83 @@ fn activity(f: &mut Frame, app: &App, area: Rect, spinner: &mut ThrobberState) {
 
 type Surface<'a> = DeclareCtx<'a, App, Msg>;
 
-fn action(ctx: &mut Surface<'_>, key: char, title: &'static str, rect: Rect, busy: bool) {
-    let ui = Theme::new(ctx.state().form.theme);
+fn emphasize(ctx: &mut Surface<'_>, area: Rect, focused: bool) {
+    if focused {
+        ctx.paint(move |paint| {
+            paint.with_buffer(area, |r, buf| {
+                buf.set_style(r, ratatui::style::Style::new().bold())
+            })
+        });
+    }
+}
+
+fn marker(ctx: &mut Surface<'_>, id: &'static str, rect: Rect) -> Rect {
+    let [mark, body] = Layout::horizontal([Length(2), Min(0)]).areas(rect);
+    if ctx.state().focus.contains_path([id]) {
+        ctx.paint_widget("▶".bold(), mark);
+    }
+    body
+}
+
+fn action(ctx: &mut Surface<'_>, key: char, title: &str, rect: Rect, busy: bool) {
+    let ui = Theme::new(ctx.state().theme());
+    let id = key.to_string();
+    let focused = ctx.state().focus.contains_path([id.clone()]);
+    let label = if focused {
+        format!("▶ {title}")
+    } else {
+        title.to_owned()
+    };
     ctx.component(
-        title,
-        Button::new(title)
+        id,
+        Button::new(label)
             .ghost()
             .style(move |_| ui.button(key))
             .disabled(busy)
             .on_press(move || Msg::Action(key)),
         rect,
-    )
+    );
+    emphasize(ctx, rect, focused);
 }
 
 fn settings(ctx: &mut Surface<'_>, app: &App, area: Rect) {
-    let ui = Theme::new(app.form.theme);
-    let panel = ui
-        .panel("Preferences", false)
-        .padding(Padding::horizontal(1));
+    let ui = Theme::new(app.theme());
+    let dirty = app.form.dirty(&app.paths);
+    let title = if dirty {
+        "Preferences  [Unsaved changes]"
+    } else {
+        "Preferences"
+    };
+    let panel = ui.panel(title, false).padding(Padding::horizontal(1));
     let inner = panel.inner(area);
     ctx.paint_widget(panel, area);
     let [
         options,
         _,
         fields,
+        rules,
+        token,
         _,
         command,
-        description,
         status,
-        notes,
+        _,
         actions,
     ] = Layout::vertical([
         Length(1),
-        Length(1),
+        Max(1),
         Length(6),
         Length(1),
         Length(1),
+        Max(1),
         Length(1),
         Length(1),
         Min(0),
         Length(1),
     ])
     .areas(inner);
-    let [channel, theme] = Layout::horizontal([Fill(1); 2]).areas(options);
+    let [channel, theme] = Layout::horizontal([Fill(1); 2]).spacing(2).areas(options);
+    let channel = marker(ctx, "channel", channel);
+    let theme = marker(ctx, "theme", theme);
     ctx.component(
         "channel",
         Cycle::new(github::Channel::ALL.map(|c| format!("[p] Default channel: {}", c.label())))
@@ -195,9 +276,13 @@ fn settings(ctx: &mut Surface<'_>, app: &App, area: Rect) {
             .selection(|a: &App| a.form.theme as usize, Msg::Theme),
         theme,
     );
+    emphasize(ctx, channel, app.focus.contains_path(["channel"]));
+    emphasize(ctx, theme, app.focus.contains_path(["theme"]));
+    let rows = Layout::vertical([Length(3); 2]).split(fields);
     for (i, id) in FIELDS.iter().copied().enumerate() {
-        let rows = Layout::vertical([Length(3); 2]).split(fields);
-        let cols = Layout::horizontal([Percentage(50); 2]).split(rows[i / 2]);
+        let cols = Layout::horizontal([Fill(1); 2])
+            .spacing(2)
+            .split(rows[i / 2]);
         let mut input = Input::new().value(
             move |a: &App| &a.form.fields[i],
             move |value| Msg::Setting(i, value),
@@ -207,27 +292,32 @@ fn settings(ctx: &mut Surface<'_>, app: &App, area: Rect) {
                 .mask_char('•')
                 .placeholder("Optional · or set GITHUB_TOKEN")
         }
-        ctx.component(
-            id,
-            Field {
-                title: id,
-                input: Some(input),
-            },
-            cols[i % 2],
-        );
+        let error = app
+            .form
+            .error
+            .as_ref()
+            .filter(|(idx, _)| *idx == i)
+            .map(|(_, message)| message.as_str());
+        dialog::field(ctx, id, input, &app.form.fields[i], error, cols[i % 2]);
     }
-    ctx.component(
-        "command",
-        Checkbox::new("[g] Enable godot command").checked(|a: &App| a.form.command, Msg::Command),
-        command,
+    ctx.paint_widget(
+        Paragraph::new("  Use absolute paths or ~/. Clear a path to restore its default.")
+            .fg(ui.controls.muted_foreground),
+        rules,
     );
     ctx.paint_widget(
-        Paragraph::new(
-            "   Run godot in a terminal using the project pin or global default."
-                .fg(ui.controls.muted_foreground),
-        ),
-        description,
+        Paragraph::new("  The GitHub token is stored in plain text in config.toml.")
+            .fg(ui.controls.warning),
+        token,
     );
+    let command = marker(ctx, "command", command);
+    ctx.component(
+        "command",
+        Checkbox::new("[g] Enable godot shim command")
+            .checked(|a: &App| a.form.command, Msg::Command),
+        command,
+    );
+    emphasize(ctx, command, app.focus.contains_path(["command"]));
     let state = if app.form.command != app.paths.settings.godot_command.is_some()
         && app.form.status == "Disabled"
     {
@@ -238,25 +328,12 @@ fn settings(ctx: &mut Surface<'_>, app: &App, area: Rect) {
         &app.form.status
     };
     ctx.paint_widget(
-        Paragraph::new(format!("   Status: {state}").fg(ui.controls.primary)),
+        Paragraph::new(middle(&format!("  {state}"), status.width as usize))
+            .fg(ui.controls.primary),
         status,
     );
-    if notes.height >= 2 {
-        ctx.paint_widget(
-            Paragraph::new(vec![
-                Line::from(
-                    " Clear a path to restore its default. Existing files stay in place."
-                        .fg(ui.controls.muted_foreground),
-                ),
-                Line::from(
-                    " Tokens are saved in config.toml. Use GITHUB_TOKEN to avoid storing one."
-                        .fg(ui.controls.muted_foreground),
-                ),
-            ]),
-            notes,
-        );
-    }
-    let [save, cache, clear] = Layout::horizontal([Length(20), Min(0), Length(18)]).areas(actions);
+    let [save, discard, cache, clear] =
+        Layout::horizontal([Length(12), Length(23), Min(0), Length(18)]).areas(actions);
     ctx.paint_widget(
         Paragraph::new(format!("Cache: {}", size(app.cache)))
             .right_aligned()
@@ -264,40 +341,80 @@ fn settings(ctx: &mut Surface<'_>, app: &App, area: Rect) {
         cache,
     );
     let busy = app.progress.is_some();
-    action(ctx, 's', "[s] Save settings", save, busy);
+    action(ctx, 's', "[s] Save", save, busy);
+    action(ctx, 'd', "[d] Discard changes", discard, !dirty);
     action(ctx, 'c', "[c] Clear cache", clear, busy);
 }
 
 fn header(f: &mut Frame, app: &App, area: Rect) {
-    let ui = Theme::new(app.form.theme);
-    let mut context = vec![];
-    for (label, id) in [("Global", &app.global), ("Project", &app.local)] {
-        if let Some(id) = id {
-            context.push(format!("  {label} ").fg(ui.controls.muted_foreground));
-            context.push(id.as_str().fg(ui.controls.primary));
-        }
-    }
-    let context = Line::from(context);
-    let [title, versions] =
-        Layout::horizontal([Min(12), Length(context.width() as u16)]).areas(area);
+    let ui = Theme::new(app.theme());
+    let [top, project, warning] = Layout::vertical([
+        Length(1),
+        Length(u16::from(app.local.is_some())),
+        Length(u16::from(app.missing_pin())),
+    ])
+    .areas(area);
+    let global = app
+        .global
+        .as_ref()
+        .map(|id| format!("Global: {}", middle(id, area.width as usize / 3)))
+        .unwrap_or_default();
+    let [title, default] = Layout::horizontal([Min(0), Length(global.len() as u16)]).areas(top);
+    let cwd = middle(
+        &app.paths.display_path(&app.paths.cwd),
+        title.width.saturating_sub(8) as usize,
+    );
     f.render_widget(
         Line::from(vec![
             "gdvm  ".fg(ui.controls.primary).bold(),
-            app.paths
-                .display_path(&app.paths.cwd)
-                .fg(ui.controls.foreground),
+            cwd.fg(ui.controls.foreground),
         ]),
         title,
     );
-    f.render_widget(context.right_aligned(), versions);
+    f.render_widget(Line::raw(global).right_aligned(), default);
+    if let (Some(id), Some(dir)) = (&app.local, &app.pin_dir) {
+        let missing = app.missing_pin();
+        let label = format!(
+            "Project: {}{}  ·  from ",
+            middle(
+                app.pin_raw.as_deref().unwrap_or(id),
+                area.width as usize / 2
+            ),
+            if missing { " (MISSING)" } else { "" }
+        );
+        let source = middle(
+            &app.paths.display_path(dir),
+            (area.width as usize).saturating_sub(Span::raw(&label).width()),
+        );
+        let color = if missing {
+            ui.controls.warning
+        } else {
+            ui.controls.primary
+        };
+        f.render_widget(
+            Line::from(vec![
+                label.fg(color).bold(),
+                source.fg(ui.controls.foreground),
+            ]),
+            project,
+        );
+        if missing {
+            let recovery = if app.missing_custom() {
+                "Missing editor · [r] Register again in Installed"
+            } else {
+                "Matching build in Available Releases · select it to install"
+            };
+            f.render_widget(Paragraph::new(recovery).fg(ui.controls.warning), warning);
+        }
+    }
 }
 
 fn browser(ctx: &mut Surface<'_>, app: &App, area: Rect, ids: &[&str]) {
-    let ui = Theme::new(app.form.theme);
+    let ui = Theme::new(app.theme());
     let available = app.page == Page::Available;
     if !available && app.builds.is_empty() {
         let panel = ui.panel("Editors", false);
-        let welcome = panel.inner(area).centered(Length(36), Length(4));
+        let welcome = panel.inner(area).centered(Length(38), Length(4));
         ctx.paint_widget(panel, area);
         let [heading, _, browse, custom] =
             Layout::vertical([Length(1), Length(1), Length(1), Length(1)]).areas(welcome);
@@ -305,68 +422,105 @@ fn browser(ctx: &mut Surface<'_>, app: &App, area: Rect, ids: &[&str]) {
             Paragraph::new("No editors installed").centered().bold(),
             heading,
         );
+        let label = if app.missing_custom() {
+            "[Tab] Browse other editors"
+        } else {
+            "[Tab] Browse Godot releases"
+        };
+        let browse = marker(ctx, "builds", browse);
         ctx.component(
             "builds",
-            Button::new("[Tab] Browse Godot releases")
+            Button::new(label)
                 .style(move |_| ui.button('i'))
                 .on_press(|| Msg::Tab(Page::Available)),
             browse,
         );
+        emphasize(ctx, browse, app.focus.contains_path(["builds"]));
         action(
             ctx,
             'r',
-            "[r] Register an existing editor",
+            if app.missing_custom() {
+                "[r] Register again"
+            } else {
+                "[r] Register an existing editor"
+            },
             custom,
             app.progress.is_some(),
         );
         return;
     }
     let right_width = (area.width.saturating_mul(2) / 5)
-        .clamp(34, 56)
+        .clamp(36, 56)
         .min(area.width / 2);
     let [left, right] = Layout::horizontal([Min(0), Length(right_width)])
         .spacing(1)
         .areas(area);
     let list = ui.panel(if available { "Releases" } else { "Editors" }, false);
-    let [filters, table] = Layout::vertical([Length(2), Min(0)]).areas(list.inner(left));
+    let [filters, count, table] =
+        Layout::vertical([Length(1), Length(1), Min(0)]).areas(list.inner(left));
     ctx.paint_widget(list, left);
-    let mut spans = vec![Span::raw(" ")];
-    let gap = if filters.width < 46 { " " } else { "   " };
+    let filter = app.filter();
+    let mut spans = vec![];
     if available {
         spans.push("p ".fg(ui.controls.primary).bold());
-        spans.push(format!("Channel: {}{gap}", app.channel.label()).fg(ui.controls.foreground));
+        let prefix = if !filter.query.is_empty() && filters.width < 50 {
+            ""
+        } else {
+            "Channel: "
+        };
+        spans.push(format!("{prefix}{} ", app.channel.label()).fg(ui.controls.foreground));
     }
     spans.extend([
         "m ".fg(ui.controls.primary).bold(),
         format!(
-            "{}{gap}",
-            if app.flavor == crate::app::Flavor::All {
+            "{} ",
+            if filter.flavor == crate::app::Flavor::All {
                 "All editions"
             } else {
-                app.flavor.label()
+                filter.flavor.label()
             }
         )
         .fg(ui.controls.foreground),
         "/ ".fg(ui.controls.primary).bold(),
-        if app.filter.is_empty() {
-            "Search".fg(ui.controls.muted_foreground)
-        } else {
-            app.filter.clone().fg(ui.controls.primary)
-        },
     ]);
+    let remaining = (filters.width as usize).saturating_sub(spans.iter().map(Span::width).sum());
+    spans.push(if filter.query.is_empty() {
+        "Search".fg(ui.controls.muted_foreground)
+    } else {
+        middle(&filter.query, remaining).fg(ui.controls.primary)
+    });
     ctx.paint_widget(Paragraph::new(Line::from(spans)), filters);
+    let total = if available {
+        app.releases.len()
+    } else {
+        app.builds.len()
+    };
+    let summary = if available && app.catalog_time.is_none() && total == 0 {
+        if app.catalog_failed {
+            " Catalog unavailable".into()
+        } else {
+            " Loading releases…".into()
+        }
+    } else {
+        format!(" Showing {} of {total}", ids.len())
+    };
+    ctx.paint_widget(
+        Paragraph::new(summary).fg(ui.controls.muted_foreground),
+        count,
+    );
     ctx.component("builds", builds::Builds::default(), table);
-
     let panel = ui
         .panel("Build inspector", false)
         .padding(Padding::horizontal(1));
     let inner = panel.inner(right);
     ctx.paint_widget(panel, right);
     let Some(&id) = ids.get(app.row) else {
-        let message = if !app.filter.is_empty() || app.flavor != crate::app::Flavor::All {
-            "No matches. Press Esc to reset the filters."
-        } else if app.progress.is_some() {
+        let message = if available && app.catalog_failed && total == 0 {
+            "Release data unavailable."
+        } else if available && app.catalog_time.is_none() && total == 0 {
             "Loading releases…"
+        } else if !filter.query.is_empty() || filter.flavor != crate::app::Flavor::All {
+            "No matches. Press Esc to reset the filters."
         } else {
             "No releases found. Press p to switch channels or f to reload."
         };
@@ -382,10 +536,8 @@ fn browser(ctx: &mut Surface<'_>, app: &App, area: Rect, ids: &[&str]) {
 }
 
 fn inspector(ctx: &mut Surface<'_>, app: &App, id: &str, area: Rect) {
-    let ui = Theme::new(app.form.theme);
+    let ui = Theme::new(app.theme());
     let build = app.builds.iter().find(|b| b.id == id);
-    let channel = github::channel(id);
-    let edition = if id.ends_with("-mono") { ".NET" } else { "STD" };
     let sha = app
         .checks
         .get(id)
@@ -395,127 +547,228 @@ fn inspector(ctx: &mut Surface<'_>, app: &App, id: &str, area: Rect) {
             Some(_) => "Checked on install",
             None => "On install",
         });
-    let label = |name: &str| format!("{name:<11}").fg(ui.controls.muted_foreground);
-    let path = |path: &std::path::Path| {
-        let mut value = app.paths.display_path(path);
-        let width = area.width.saturating_sub(11) as usize;
-        if Span::raw(&value).width() > width {
-            let mut tail = String::new();
-            for c in value.chars().rev().take(width) {
-                if Span::raw(&tail).width() + Span::raw(c.to_string()).width() >= width {
-                    break;
-                }
-                tail.insert(0, c);
-            }
-            value = format!("…{tail}");
-        }
-        value.fg(ui.controls.foreground)
-    };
     let engine = build
         .map(|b| b.binary.clone())
         .unwrap_or_else(|| app.paths.versions().join(id));
     let templates = build
         .map(|b| b.templates.clone())
         .unwrap_or_else(|| app.paths.folder(id));
-    let meta = vec![
+    let installed = app.template_ids.contains(id);
+    let export = if installed { "Installed" } else { "Missing" };
+    let width = area.width as usize;
+    let mut meta = vec![
+        Line::from(middle(id, width).fg(ui.controls.primary).bold()),
         Line::from(vec![
-            label("Version"),
-            id.to_string().fg(ui.controls.primary).bold(),
-        ]),
-        Line::from(vec![
-            label("Channel"),
-            channel.fg(builds::channel_color(ui, channel)),
-        ]),
-        Line::from(vec![
-            label("Edition"),
-            edition.fg(if edition == ".NET" {
-                ui.mono
-            } else {
-                ui.controls.foreground
-            }),
-        ]),
-        Line::from(vec![
-            label("SHA-512"),
+            "SHA-512: ".fg(ui.controls.muted_foreground),
             sha.to_owned().fg(match sha {
                 "Verified" => ui.success,
                 "Failed" => ui.controls.destructive,
                 _ => ui.controls.foreground,
             }),
         ]),
-        Line::from(vec![label("Engine"), path(&engine)]),
-        Line::from(vec![label("Templates"), path(&templates)]),
+        Line::from(vec![
+            "Export templates: ".fg(ui.controls.muted_foreground),
+            export.fg(if installed {
+                ui.success
+            } else {
+                ui.controls.warning
+            }),
+        ]),
     ];
-    let mut buttons = vec![];
-    if let Some(b) = build {
-        buttons.push(('o', "[Enter] Launch"));
-        if !b.custom {
-            buttons.push(('t', "[t] Templates"));
-        }
-        buttons.extend([
-            ('g', "[g] Set Global"),
-            ('l', "[l] Pin Local"),
-            ('v', "[v] Verify"),
-            ('d', "[d] Remove"),
-        ]);
+    let busy = app.progress.is_some();
+    let stage = app.stage(id);
+    let fallback = build.is_some() && app.missing_pin();
+    let show_templates = build.is_some_and(|b| !b.custom) && !installed;
+    let extra = if stage.is_some() || build.is_none() {
+        0
     } else {
-        buttons.push(('i', "[Enter/i] Install"));
+        2 + u16::from(show_templates)
+    };
+    let launch = if fallback {
+        format!("Launch {id} (fallback)")
+    } else {
+        "[Enter] Launch".into()
+    };
+    let long_launch = fallback && launch.len() > width && stage.is_none();
+    let alternative_rows = if long_launch {
+        wrap_lines(id, width)
+    } else {
+        vec![]
+    };
+    let [details, paths, divider, primary, alternative, others] = Layout::vertical([
+        Min(0),
+        Length(1),
+        Length(1),
+        Length(1),
+        Length((alternative_rows.len() as u16).min(area.height.saturating_sub(6 + extra))),
+        Length(extra),
+    ])
+    .areas(area);
+    let separate_labels = details.height >= 7;
+    for (label, location) in [
+        (if build.is_some() { "Editor" } else { "Install" }, engine),
+        ("Export", templates),
+    ] {
+        let value = app.paths.display_path(&location);
+        if separate_labels {
+            meta.push(Line::from(label.fg(ui.controls.muted_foreground)));
+            let leaf = value.rsplit(['/', '\\']).next().unwrap_or_default();
+            if Span::raw(leaf).width() + 2 > width && details.height >= 9 {
+                let abbreviated = middle(&value, width * 2);
+                let rows = wrap_lines(&abbreviated, width);
+                meta.extend(rows.into_iter().map(Line::raw));
+            } else {
+                meta.push(Line::raw(middle(&value, width)));
+            }
+        } else {
+            meta.push(Line::from(vec![
+                format!("{label:<8}").fg(ui.controls.muted_foreground),
+                middle(&value, width.saturating_sub(8)).fg(ui.controls.foreground),
+            ]));
+        }
     }
-    let n = buttons.len().div_ceil(2) as u16;
-    let [details, divider, grid] = Layout::vertical([Min(0), Length(1), Length(n)]).areas(area);
+    if build.is_some_and(|b| b.custom) {
+        meta.push(Line::raw("Custom templates are local."));
+    }
     ctx.paint_widget(Paragraph::new(meta), details);
+    action(ctx, 'P', "[P] Full paths", paths, false);
     ctx.paint_widget(
         Paragraph::new("─".repeat(divider.width as usize)).fg(ui.controls.border),
         divider,
     );
-    let columns = if buttons.len() == 1 { 1 } else { 2 };
-    let rows = Layout::vertical(vec![Length(1); n as usize]).split(grid);
-    for (i, (key, title)) in buttons.into_iter().enumerate() {
-        let cols = Layout::horizontal(vec![Fill(1); columns]).split(rows[i / columns]);
-        action(ctx, key, title, cols[i % columns], app.progress.is_some());
+    if let Some(phase) = stage {
+        ctx.paint_widget(
+            Paragraph::new(phase)
+                .bold()
+                .centered()
+                .fg(ui.controls.primary),
+            primary,
+        );
+    } else if let Some(b) = build {
+        if long_launch {
+            action(ctx, 'o', "Launch (fallback)", primary, busy);
+            ctx.paint_widget(
+                Paragraph::new(alternative_rows.join("\n"))
+                    .centered()
+                    .bold(),
+                alternative,
+            );
+        } else {
+            action(ctx, 'o', &launch, primary, busy);
+        }
+        let [download, select, manage] =
+            Layout::vertical([Length(u16::from(show_templates)), Length(1), Length(1)])
+                .areas(others);
+        if show_templates {
+            action(ctx, 't', "[t] Get export templates", download, busy);
+        }
+        let [default, pin] = Layout::horizontal([Fill(1); 2]).areas(select);
+        let [verify, remove] = Layout::horizontal([Fill(1); 2]).areas(manage);
+        action(ctx, 'g', "[g] Default", default, busy);
+        action(ctx, 'l', "[l] Pin here", pin, busy);
+        action(ctx, 'v', "[v] Verify", verify, busy);
+        action(
+            ctx,
+            'd',
+            if b.custom {
+                "[d] Unregister"
+            } else {
+                "[d] Delete"
+            },
+            remove,
+            busy,
+        );
+    } else {
+        action(ctx, 'i', "[Enter/i] Install", primary, busy);
     }
 }
 
-const FOOTER_HEIGHT: u16 = 1;
 fn footer(f: &mut Frame, app: &App, area: Rect) {
-    let ui = Theme::new(app.form.theme);
-    let hints: &[(&str, &str)] = match app.modal {
-        Some(Modal::Help) => &[("Esc", "Close")],
-        Some(m) if m.confirmation() => &[
-            ("y", "Confirm"),
-            ("n", "Cancel"),
-            ("←/→", "Focus"),
-            ("Enter", "Select"),
-        ],
-        Some(_) => &[
-            ("Tab", "Next"),
-            ("Shift+Tab", "Back"),
-            ("Enter", "Submit"),
-            ("Esc", "Cancel"),
-        ],
-        None if app.log_offset.is_some() => &[("↑↓", "Scroll"), ("Esc", "Back")],
-        None if app.page == Page::Settings => &[
-            ("↑↓", "Fields"),
-            ("Tab", "View"),
-            ("?", "Help"),
-            ("q", "Quit"),
-        ],
-        None if app.page == Page::Installed && app.builds.is_empty() => {
-            &[("?", "Help"), ("q", "Quit")]
+    let ui = Theme::new(app.theme());
+    let busy = app.progress.is_some();
+    let hints = match app.modal {
+        Some(Modal::Help | Modal::Paths) => "[↑↓] Scroll   [Esc] Close".to_owned(),
+        Some(_) if app.pending_confirmation() => "[Esc] Cancel".into(),
+        Some(Modal::Register) if busy => "Checking registration…".into(),
+        Some(m) if m.confirmation() => {
+            "[Tab/←→] Focus   [Enter] Activate   [y] Confirm   [n/Esc] Cancel".into()
         }
-        None => &[
-            ("↑↓", "Select"),
-            ("Tab", "View"),
-            ("a", "Activity"),
-            ("?", "Help"),
-            ("q", "Quit"),
-        ],
+        Some(_) => "[Tab/Shift+Tab] Focus   [←→] Edit   [Enter] Activate   [Esc] Cancel".into(),
+        None if app.editing() => {
+            "[←→] Caret   [Tab/Shift+Tab] Fields   [Enter/Esc] Finish editing".into()
+        }
+        None if app.quitting => "Waiting for active job before quitting…".into(),
+        None => {
+            let mut keys = vec![];
+            if app.log_offset.is_some() {
+                keys.extend(["[↑↓] Scroll", "[Esc] Back"]);
+            } else {
+                if app.page == Page::Installed {
+                    keys.push("[r] Register");
+                }
+                if app.page != Page::Settings && app.can_unpin() {
+                    keys.push("[u] Unpin");
+                }
+                if !busy {
+                    keys.push(if app.page == Page::Settings {
+                        "[↑↓] Fields"
+                    } else {
+                        "[↑↓] Select"
+                    });
+                }
+                if app.settings_traversal() {
+                    keys.extend(["[Tab] Focus", "[←→] View"]);
+                } else {
+                    keys.push("[Tab] View");
+                }
+                if !busy && !app.can_unpin() {
+                    keys.push("[a] Activity");
+                }
+                keys.push("[?] Help");
+            }
+            keys.push(if busy {
+                "[q] Quit (waits for active job)"
+            } else {
+                "[q] Quit"
+            });
+            keys.join("  ")
+        }
     };
-    let mut spans = vec![];
-    for &(key, label) in hints {
-        spans.push(key.fg(ui.controls.primary).bold());
-        spans.push(format!(" {label}   ").fg(ui.controls.muted_foreground));
+    f.render_widget(Paragraph::new(hints).bold().fg(ui.controls.primary), area);
+}
+
+fn status(f: &mut Frame, app: &App, area: Rect, banner_area: Rect) {
+    let ui = Theme::new(app.theme());
+    if app.page == Page::Available && app.catalog_failed && app.log_offset.is_none() {
+        let mut banner = "Couldn't load releases · [f] Retry · [a] Activity details".to_owned();
+        if let Some(timestamp) = app.catalog_time {
+            let seconds = timestamp.elapsed().unwrap_or_default().as_secs();
+            let age = match seconds {
+                0..60 => format!("{seconds}s"),
+                60..3600 => format!("{}m", seconds / 60),
+                _ => format!("{}h", seconds / 3600),
+            };
+            banner.push_str(&format!(" · Cache: {age} old"));
+        }
+        f.render_widget(
+            Paragraph::new(banner).fg(ui.controls.warning).bold(),
+            banner_area,
+        );
     }
-    f.render_widget(Line::from(spans), area);
+    if let Some(notice) = &app.notice {
+        let (label, color) = if notice.error {
+            ("Error", ui.controls.destructive)
+        } else {
+            ("OK", ui.success)
+        };
+        let text = format!("{label}  {}", notice.message);
+        f.render_widget(
+            Paragraph::new(middle(&text, area.width as usize))
+                .fg(color)
+                .bold(),
+            area,
+        );
+    }
 }
 
 pub fn render(
@@ -525,7 +778,7 @@ pub fn render(
     spinner: &mut ThrobberState,
 ) {
     let area = f.area();
-    let ui = Theme::new(app.form.theme);
+    let ui = Theme::new(app.theme());
     f.render_widget(
         Block::default()
             .fg(ui.controls.foreground)
@@ -538,33 +791,51 @@ pub fn render(
     } else {
         0
     };
-    let [head, nav, body, log, foot] = Layout::vertical([
+    let header_height = 1 + u16::from(app.local.is_some()) + u16::from(app.missing_pin());
+    let [head, nav, banner, body, log, notice, foot] = Layout::vertical([
+        Length(header_height),
         Length(1),
-        Length(1),
+        Length(u16::from(
+            app.page == Page::Available && app.catalog_failed && app.log_offset.is_none(),
+        )),
         Min(0),
         Length(log_height),
-        Length(FOOTER_HEIGHT),
+        Length(1),
+        Length(1),
     ])
     .areas(area);
     header(f, app, head);
     footer(f, app, foot);
     let ids = app.ids();
     let count = if loading {
-        "…".into()
+        " (…)".to_owned()
+    } else if app.catalog_time.is_some() || !app.releases.is_empty() {
+        format!(" ({})", app.releases.len())
     } else {
-        app.releases.len().to_string()
+        String::new()
     };
     let tabs = [
-        Tab::new(Page::Installed, format!("Installed ({})", app.builds.len())),
-        Tab::new(Page::Available, format!("Available Releases ({count})")),
-        Tab::new(Page::Settings, "Settings"),
-    ];
+        (Page::Installed, format!("Installed ({})", app.builds.len())),
+        (Page::Available, format!("Available Releases{count}")),
+        (Page::Settings, "Settings".to_owned()),
+    ]
+    .map(|(page, label)| {
+        Tab::new(
+            page,
+            if app.page == page {
+                format!("▶ {label}")
+            } else {
+                label
+            },
+        )
+    });
     if app.log_offset.is_some() {
         activity(f, app, body, spinner);
     }
     if log_height > 0 {
         activity(f, app, log, spinner);
     }
+    status(f, app, notice, banner);
     runtime.render(f, area, app, &ui.controls, |ctx| {
         ctx.component(
             "tabs",
@@ -582,19 +853,9 @@ pub fn render(
             }
         }
         if let Some(kind) = app.modal {
-            let dialog = Dialog(kind);
+            let dialog = Dialog::new(kind);
             let rect = dialog.area(area);
             ctx.modal("dialog", dialog, rect)
         }
     });
-    if !app.toasts.is_empty() && app.log_offset.is_none() && app.modal.is_none() {
-        f.render_widget(
-            ToasterWidget::new(&app.toasts, app.since.elapsed())
-                .toast_width(44)
-                .inset(0, 0)
-                .position(ToastPosition::BottomRight)
-                .style(ui.toast()),
-            toast_area(area),
-        );
-    }
 }

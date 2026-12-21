@@ -1,16 +1,31 @@
 use crate::core::{
     github,
     installer::{self, Progress},
-    paths::Paths,
+    paths::{Paths, PinReferences, free_space},
     verifier,
 };
-use anyhow::Result;
-use std::path::PathBuf;
+use anyhow::{Context, Result};
+use std::{
+    path::PathBuf,
+    sync::{
+        Arc,
+        atomic::{AtomicBool, Ordering},
+    },
+};
 use tokio::sync::mpsc::Sender;
 
 #[derive(Clone)]
 pub(super) enum Job {
-    Releases(github::Channel),
+    Releases(github::Channel, bool),
+    Preview {
+        id: String,
+        templates: bool,
+    },
+    InspectRemoval {
+        id: String,
+        cancelled: Arc<AtomicBool>,
+    },
+    Unpin,
     Clear,
     Launch(String),
     Engine(String),
@@ -29,14 +44,31 @@ pub(super) enum Job {
 }
 
 pub(super) enum Outcome {
-    Releases(Vec<String>),
+    Releases(github::Catalog),
+    Preview(Preview),
+    Removal {
+        global: Option<String>,
+        references: PinReferences,
+    },
     Changed,
+}
+
+pub struct Preview {
+    pub id: String,
+    pub templates: bool,
+    pub bytes: u64,
+    pub cache_free: u64,
+    pub target: PathBuf,
+    pub target_free: u64,
 }
 
 impl Job {
     pub fn label(&self) -> String {
         match self {
-            Self::Releases(_) => "Fetch GitHub releases".into(),
+            Self::Preview { id, .. } => format!("Check archive for {id}"),
+            Self::InspectRemoval { .. } => "Check project pins".into(),
+            Self::Unpin => "Unpin this folder".into(),
+            Self::Releases(..) => "Fetch GitHub releases".into(),
             Self::Clear => "Clear download cache".into(),
             Self::Launch(id) => format!("Launch {id}"),
             Self::Engine(id) => format!("Install {id}"),
@@ -57,8 +89,40 @@ impl Job {
                 // Reap the editor without tying its lifetime to the terminal UI.
                 std::thread::spawn(move || editor.wait());
             }
-            Self::Releases(channel) => {
-                return Ok(Outcome::Releases(github::available(&paths, channel).await?));
+            Self::InspectRemoval { id, cancelled } => {
+                return tokio::task::spawn_blocking(move || {
+                    let references = paths.references(&id, || cancelled.load(Ordering::Relaxed));
+                    let global = paths.global()?.map(|raw| paths.resolve_id(&raw));
+                    Ok(Outcome::Removal { global, references })
+                })
+                .await?;
+            }
+            Self::Unpin => std::fs::remove_file(paths.cwd.join(".godot-version"))?,
+            Self::Preview { id, templates } => {
+                let target = if templates {
+                    paths.load(&id)?.templates
+                } else {
+                    paths.versions().join(&id)
+                };
+                let tag = id.strip_suffix("-mono").unwrap_or(&id);
+                let release = github::release(&paths, tag).await?;
+                let bytes = release
+                    .metadata(&github::filename(&id, templates)?)?
+                    .size
+                    .context("Archive size unavailable")?;
+                return Ok(Outcome::Preview(Preview {
+                    cache_free: free_space(&paths.downloads())?,
+                    target_free: free_space(&target)?,
+                    target,
+                    bytes,
+                    id,
+                    templates,
+                }));
+            }
+            Self::Releases(channel, force) => {
+                return Ok(Outcome::Releases(
+                    github::available(&paths, channel, force).await?,
+                ));
             }
             Self::Engine(id) | Self::Templates(id) => {
                 installer::install(paths, id, templates, tx).await?

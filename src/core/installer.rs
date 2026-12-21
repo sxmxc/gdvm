@@ -337,6 +337,7 @@ mod tests {
         .into_bytes();
         let assets = [&filename[..], &template[..], "SHA512-SUMS.txt"].map(|name| github::Asset {
             name: name.into(),
+            size: None,
             browser_download_url: format!("https://example.invalid/{name}"),
         });
         let release = github::Release {

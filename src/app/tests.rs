@@ -57,12 +57,6 @@ async fn custom_build_lifecycle() -> Result<()> {
         templates: dir.join("tpl"),
         cwd: dir.clone(),
     });
-    async fn execute(app: &mut App, job: Job) {
-        let (tx, _rx) = mpsc::channel(32);
-        app.begin(&job);
-        let outcome = job.clone().run(app.paths.clone(), tx).await;
-        app.finish(job, outcome);
-    }
     app.key(KeyCode::Char('r'));
     for (i, value) in [
         "nightly",
@@ -75,30 +69,37 @@ async fn custom_build_lifecycle() -> Result<()> {
         app.update(Msg::Edit(i, InputState::new(value)));
     }
     let job = app.update(Msg::Accept).unwrap();
-    execute(&mut app, job).await;
+    run_job(&mut app, job).await;
     assert_eq!(app.selected(), Some("nightly"));
-    for key in ['u', 'l', 'v'] {
-        let job = app.key(KeyCode::Char(key)).unwrap();
-        execute(&mut app, job).await;
+    for key in ['g', 'l', 'v'] {
+        let action = app.key(KeyCode::Char(key));
+        let job = if key == 'l' {
+            app.update(Msg::Accept)
+        } else {
+            action
+        }
+        .unwrap();
+        run_job(&mut app, job).await;
     }
     assert_eq!(app.paths.global()?.as_deref(), Some("nightly"));
     assert_eq!(app.paths.local()?.as_deref(), Some("nightly"));
     assert_eq!(app.checks["nightly"], "Verified");
     fs::write(templates.join("new"), "changed")?;
     let job = app.key(KeyCode::Char('v')).unwrap();
-    execute(&mut app, job).await;
+    run_job(&mut app, job).await;
     assert_eq!(app.checks["nightly"], "Failed");
     assert!(app.activity[0].contains("mismatch"));
-    assert!(!app.toasts.is_empty());
+    assert!(app.notice.is_some());
     fs::remove_file(templates.join("new"))?;
     fs::write(&binary, "changed")?;
     assert!(crate::core::verifier::verify(&app.paths, &app.builds[0], |_, _, _| {}).is_err());
     app.key(KeyCode::Char('d'));
     app.update(Msg::Close);
     assert!(app.paths.load("nightly").is_ok());
-    app.key(KeyCode::Char('d'));
+    let inspect = app.key(KeyCode::Char('d')).unwrap();
+    run_job(&mut app, inspect).await;
     let job = app.update(Msg::Accept).unwrap();
-    execute(&mut app, job).await;
+    run_job(&mut app, job).await;
     assert!(app.builds.is_empty() && app.global.is_none());
     assert!(templates.is_dir() && binary.is_file());
     Ok(())
@@ -115,15 +116,19 @@ fn edition_and_text_filters_combine() -> Result<()> {
     });
     assert!(matches!(
         app.key(KeyCode::Tab),
-        Some(Job::Releases(Channel::Stable))
+        Some(Job::Releases(Channel::Stable, false))
     ));
     app.finish(
-        Job::Releases(Channel::Stable),
-        Ok(Outcome::Releases(vec![
-            "4.4-stable".into(),
-            "4.4-stable-mono".into(),
-            "4.5-stable-mono".into(),
-        ])),
+        Job::Releases(Channel::Stable, false),
+        Ok(Outcome::Releases(github::Catalog {
+            ids: vec![
+                "4.4-stable".into(),
+                "4.4-stable-mono".into(),
+                "4.5-stable-mono".into(),
+            ],
+            timestamp: SystemTime::now(),
+            warning: None,
+        })),
     );
     app.key(KeyCode::Char('m'));
     assert_eq!(app.ids(), ["4.4-stable"]);
@@ -133,7 +138,10 @@ fn edition_and_text_filters_combine() -> Result<()> {
     app.update(Msg::Edit(0, InputState::new("4.5")));
     app.update(Msg::Accept);
     assert_eq!(app.ids(), ["4.5-stable-mono"]);
-    assert!(matches!(app.key(KeyCode::Char('i')),Some(Job::Engine(id)) if id=="4.5-stable-mono"));
+    assert!(
+        matches!(app.key(KeyCode::Char('i')),Some(Job::Preview{id,templates:false}) if id=="4.5-stable-mono")
+    );
+    app.update(Msg::Close);
     app.key(KeyCode::Esc);
     assert_eq!(app.ids().len(), 3);
     Ok(())
@@ -197,7 +205,7 @@ fn settings_round_trip_and_global_preservation() -> Result<()> {
         let b = terminal.backend().buffer();
         let screen: String = b.content.iter().map(|cell| cell.symbol()).collect();
         assert!(!screen.contains("sensitive-value"));
-        for text in ["Settings", "Available Releases", "q Quit"] {
+        for text in ["Settings", "Available Releases", "[q] Quit"] {
             assert!(screen.contains(text), "{text} missing on {page:?}");
         }
         assert_eq!(screen.contains("Cache:"), page == Page::Settings);
@@ -251,7 +259,7 @@ async fn release_channels_are_exclusive() -> Result<()> {
         let result = job.clone().run(paths.clone(), tx.clone()).await;
         app.finish(job, result);
         assert_eq!(app.ids(), [expected]);
-        assert!(app.toasts.is_empty());
+        assert!(app.notice.is_none());
     }
     Ok(())
 }
@@ -283,7 +291,10 @@ fn launch_uses_selection_without_changing_preferences() -> Result<()> {
     assert_eq!(paths.global()?.as_deref(), Some("default"));
     app.releases = vec!["new".into(), "pinned".into()];
     app.update(Msg::Tab(Page::Available));
-    assert!(matches!(app.key(KeyCode::Enter), Some(Job::Engine(id)) if id == "new"));
+    assert!(
+        matches!(app.key(KeyCode::Enter), Some(Job::Preview{id,templates:false}) if id == "new")
+    );
+    app.update(Msg::Close);
     app.update(Msg::Move(1, 0));
     assert!(matches!(app.key(KeyCode::Enter), Some(Job::Launch(id)) if id == "pinned"));
     app.update(Msg::Tab(Page::Installed));
@@ -359,7 +370,7 @@ fn modal_focus_and_confirmation_keys() -> Result<()> {
     let mut press = |app: &mut App, code| {
         render_test(app, &mut runtime, 90);
         let mut key = event::KeyEvent::from(code);
-        modal_navigation(&mut key);
+        modal_navigation(app, &mut key);
         if let EventResult::Emit(msg) = runtime.handle_event(CtEvent::Key(key), app) {
             return app.update(msg);
         }
@@ -367,27 +378,32 @@ fn modal_focus_and_confirmation_keys() -> Result<()> {
     };
     app.open(Modal::Register);
     press(&mut app, KeyCode::Char('y'));
+    press(&mut app, KeyCode::Left);
+    press(&mut app, KeyCode::Char('a'));
     press(&mut app, KeyCode::Right);
+    press(&mut app, KeyCode::Tab);
     press(&mut app, KeyCode::Char('n'));
     press(&mut app, KeyCode::Tab);
     press(&mut app, KeyCode::Char('t'));
-    assert_eq!(app.inputs.each_ref().map(|v| v.value()), ["y", "n", "t"]);
+    assert_eq!(app.inputs.each_ref().map(|v| v.value()), ["ay", "n", "t"]);
     press(&mut app, KeyCode::BackTab);
-    press(&mut app, KeyCode::Left);
+    press(&mut app, KeyCode::BackTab);
     press(&mut app, KeyCode::Char('2'));
-    assert_eq!(app.inputs[0].value(), "y2");
+    assert_eq!(app.inputs[0].value(), "ay2");
     press(&mut app, KeyCode::Esc);
     for modal in [Modal::Clear, Modal::Conflict, Modal::Delete] {
         app.open(modal);
         press(&mut app, KeyCode::Char('n'));
         assert!(app.modal.is_none());
         app.open(modal);
-        press(&mut app, KeyCode::Right);
         assert!(press(&mut app, KeyCode::Enter).is_none());
         assert!(app.modal.is_none());
     }
     for confirm in [KeyCode::Char('y'), KeyCode::Enter] {
         app.open(Modal::Clear);
+        if confirm == KeyCode::Enter {
+            press(&mut app, KeyCode::Right);
+        }
         assert!(matches!(press(&mut app, confirm), Some(Job::Clear)));
     }
     Ok(())
@@ -419,7 +435,8 @@ fn terminal_theme_uses_the_full_viewport_and_previews_are_temporary() -> Result<
             choice == ThemeChoice::Nord
         );
         app.update(Msg::Tab(Page::Installed));
-        assert_eq!(app.form.theme, ThemeChoice::Terminal);
+        assert_eq!(app.theme(), ThemeChoice::Terminal);
+        assert_eq!(app.form.theme, choice);
     }
     app.key(KeyCode::Char('?'));
     assert!(
@@ -473,12 +490,8 @@ fn release_rows_scroll_and_toasts_leave_the_inspector_visible() -> Result<()> {
     let screen = render_test(&app, &mut runtime, 108);
     assert!(screen.iter().any(|s| s.contains("▶ 4.24-stable")));
     assert!(screen.iter().any(|s| s.contains("Build inspector")));
-    assert!(
-        screen[17..22]
-            .iter()
-            .any(|s| s.contains("Test notification") && s.contains("│"))
-    );
-    assert!(screen[23].contains("q Quit"));
+    assert!(screen[22].contains("Test notification") && !screen[22].contains("│"));
+    assert!(screen[23].contains("[q] Quit"));
     Ok(())
 }
 
@@ -559,5 +572,406 @@ fn table_mouse_and_keyboard_share_the_scrolled_selection() -> Result<()> {
         }
     }
     assert_eq!(app.row, 2);
+    Ok(())
+}
+
+fn fixture() -> Result<(tempfile::TempDir, Paths)> {
+    let tmp = tempfile::tempdir_in("target")?;
+    let home = tmp.path().canonicalize()?;
+    let paths = Paths {
+        root: home.join(".gdvm"),
+        cwd: home.join("project"),
+        settings: Default::default(),
+        templates: home.join("templates"),
+    };
+    std::fs::create_dir_all(&paths.cwd)?;
+    Ok((tmp, paths))
+}
+
+fn compact(app: &App) -> String {
+    render_test(app, &mut test_runtime(), 80).join("\n")
+}
+
+async fn run_job(app: &mut App, job: Job) {
+    let (tx, _rx) = mpsc::channel(32);
+    app.begin(&job);
+    let result = job.clone().run(app.paths.clone(), tx).await;
+    app.finish(job, result);
+}
+
+#[tokio::test]
+async fn registration_errors_keep_every_field_and_restore_focus() -> Result<()> {
+    let (_tmp, paths) = fixture()?;
+    let binary = paths.cwd.join("editor");
+    let templates = paths.cwd.join("exports");
+    let values = [
+        "studio",
+        binary.to_str().unwrap(),
+        templates.to_str().unwrap(),
+    ];
+    let mut app = App::new(paths);
+    app.key(KeyCode::Char('r'));
+    app.inputs = values.map(InputState::new);
+    for i in [1, 2] {
+        let job = app.update(Msg::Accept).unwrap();
+        run_job(&mut app, job).await;
+        assert!(app.modal == Some(Modal::Register));
+        assert_eq!(app.inputs.each_ref().map(InputState::value), values);
+        assert!(app.focus.contains_path(["dialog", REGISTER_FIELDS[i]]));
+        let screen = render_test(&app, &mut test_runtime(), 80);
+        let row = screen
+            .iter()
+            .position(|line| line.contains(&format!("▶ {}", REGISTER_FIELDS[i])))
+            .unwrap();
+        assert!(screen[row + 2].contains("os error"));
+        if i == 1 {
+            std::fs::write(&binary, "test")?;
+        } else {
+            std::fs::create_dir(&templates)?;
+        }
+    }
+    let job = app.update(Msg::Accept).unwrap();
+    run_job(&mut app, job).await;
+    assert!(app.modal.is_none());
+    assert_eq!(app.selected(), Some("studio"));
+    Ok(())
+}
+
+#[test]
+fn settings_validation_discard_and_conflict_cancel() -> Result<()> {
+    let (_tmp, paths) = fixture()?;
+    let mut app = App::new(paths);
+    app.update(Msg::Tab(Page::Settings));
+    app.update(Msg::Setting(1, InputState::new("relative")));
+    app.update(Msg::Setting(3, InputState::new("never-print-this")));
+    app.key(KeyCode::Char('s'));
+    let screen = compact(&app);
+    assert!(app.focus.contains_path([settings::FIELDS[1]]));
+    assert_eq!(app.form.fields[1].value(), "relative");
+    assert_eq!(app.form.fields[3].value(), "never-print-this");
+    assert!(!screen.contains("never-print-this"));
+    for label in [
+        "[Unsaved changes]",
+        "▶ Download cache directory",
+        "Use an absolute path",
+        "plain text in config.toml",
+        "[d] Discard changes",
+    ] {
+        assert!(screen.contains(label), "{label}\n{screen}");
+    }
+    app.focus = FocusState::intent(["command"]);
+    assert!(
+        compact(&app)
+            .lines()
+            .any(|line| line.contains('▶') && line.contains("Enable godot shim command"))
+    );
+    app.form.command = true;
+    app.conflict = Some("/usr/local/bin/godot".into());
+    app.open(Modal::Conflict);
+    let screen = compact(&app);
+    assert!(screen.contains("/usr/local/bin/godot") && screen.contains("▶ [ Cancel ]"));
+    app.update(Msg::Close);
+    assert!(!app.form.command);
+    assert!(app.form.dirty(&app.paths));
+    app.key(KeyCode::Char('d'));
+    assert!(!app.form.dirty(&app.paths) && app.form.error.is_none());
+    assert_eq!(app.form.fields[3].value(), "");
+    Ok(())
+}
+
+#[tokio::test]
+async fn inherited_pin_and_fallback_survive_removal_and_unpin() -> Result<()> {
+    use std::fs;
+    let (_tmp, mut paths) = fixture()?;
+    let editor = paths.cwd.join("editor");
+    fs::write(&editor, "editor")?;
+    paths.register("studio-nightly-mono", &editor, None)?;
+    paths.register("4.8", &editor, None)?;
+    paths.select("studio-nightly-mono", true)?;
+    paths.select("studio-nightly-mono", false)?;
+    paths.cwd = paths.cwd.join("scenes");
+    fs::create_dir(&paths.cwd)?;
+    let mut app = App::new(paths);
+    std::fs::create_dir(app.paths.cwd.join("nested"))?;
+    std::fs::write(
+        app.paths.cwd.join("nested/.godot-version"),
+        "studio-nightly-mono",
+    )?;
+    let inspect = app.key(KeyCode::Char('d')).unwrap();
+    run_job(&mut app, inspect).await;
+    assert_eq!(app.references.as_ref().unwrap().files.len(), 2);
+    let screen = compact(&app);
+    for text in [
+        "Unregister custom editor",
+        "Global Default: will be cleared",
+        "pins will remain",
+        "▶ [ Cancel ]",
+        "manifest.json",
+    ] {
+        assert!(screen.contains(text), "{text}\n{screen}");
+    }
+    let job = app.update(Msg::Accept).unwrap();
+    run_job(&mut app, job).await;
+    app.notice = None;
+    let screen = compact(&app);
+    for text in [
+        &app.paths.display_path(&app.paths.cwd),
+        "Project: studio-nightly-mono (MISSING)",
+        "from ~/project",
+        "[r] Register again",
+        "Launch 4.8 (fallback)",
+        "Export templates: Missing",
+        "SHA-512: Local baseline",
+    ] {
+        assert!(screen.contains(text), "{text}\n{screen}");
+    }
+    assert!(!screen.contains("[u] Unpin"));
+    app.key(KeyCode::Char('r'));
+    assert_eq!(app.inputs[0].value(), "studio-nightly-mono");
+    app.update(Msg::Close);
+    app.key(KeyCode::Char('P'));
+    assert!(compact(&app).contains("Full paths"));
+    app.update(Msg::Close);
+    app.key(KeyCode::Char('l'));
+    assert!(
+        compact(&app).contains(
+            &PathBuf::from("scenes")
+                .join(".godot-version")
+                .display()
+                .to_string()
+        )
+    );
+    let job = app.update(Msg::Accept).unwrap();
+    run_job(&mut app, job).await;
+    assert!(app.can_unpin() && compact(&app).contains("[u] Unpin"));
+    app.key(KeyCode::Char('u'));
+    let job = app.update(Msg::Accept).unwrap();
+    run_job(&mut app, job).await;
+    assert!(app.missing_pin() && !app.can_unpin());
+    assert!(editor.exists());
+    Ok(())
+}
+
+#[test]
+fn failed_catalog_is_distinct_from_empty_and_filters_are_per_tab() -> Result<()> {
+    let (_tmp, paths) = fixture()?;
+    let mut app = App::new(paths);
+    assert!(!compact(&app).contains("Available Releases (0)"));
+    let job = app.key(KeyCode::Tab).unwrap();
+    app.finish(job, Err(anyhow::anyhow!("offline")));
+    app.notice = None;
+    let screen = compact(&app);
+    assert!(screen.contains("Couldn't load releases · [f] Retry · [a] Activity details"));
+    assert!(!screen.contains("No releases found"));
+    assert!(app.activity[0].contains("offline"));
+    let retry = app.key(KeyCode::Char('f')).unwrap();
+    assert!(matches!(retry, Job::Releases(_, true)));
+    app.finish(
+        retry,
+        Ok(Outcome::Releases(github::Catalog {
+            ids: vec!["4.8-stable".into(), "4.7-stable".into()],
+            timestamp: SystemTime::now() - Duration::from_secs(7200),
+            warning: Some("offline".into()),
+        })),
+    );
+    app.filter_mut().query = "4.7".into();
+    let screen = compact(&app);
+    assert!(screen.contains("Cache: 2h old") && screen.contains("Showing 1 of 2"));
+    app.update(Msg::Tab(Page::Installed));
+    assert!(app.filter().query.is_empty());
+    app.update(Msg::Tab(Page::Available));
+    assert_eq!(app.ids(), ["4.7-stable"]);
+    app.clear_filters();
+    app.finish(
+        Job::Releases(Channel::Stable, true),
+        Ok(Outcome::Releases(github::Catalog {
+            ids: vec![],
+            timestamp: SystemTime::now(),
+            warning: None,
+        })),
+    );
+    assert!(compact(&app).contains("No releases found"));
+    Ok(())
+}
+
+#[tokio::test]
+async fn downloads_preview_space_and_busy_stages_replace_actions() -> Result<()> {
+    let (_tmp, paths) = fixture()?;
+    let id = "4.8-stable";
+    let assets = [false, true].map(|templates| {
+        serde_json::json!({
+            "name": github::filename(id, templates).unwrap(),
+            "size": 1572864,
+            "browser_download_url": "https://example.invalid"
+        })
+    });
+    crate::core::paths::save(
+        &paths.cache().join(format!("{id}.json")),
+        serde_json::json!({"tag_name":id,"assets":assets}).to_string(),
+    )?;
+    let mut app = App::new(paths);
+    app.releases = vec![id.into()];
+    app.update(Msg::Tab(Page::Available));
+    for templates in [false, true] {
+        if templates {
+            let binary = app.paths.cwd.join("editor");
+            std::fs::write(&binary, "editor")?;
+            app.paths.register(id, &binary, None)?;
+            app.refresh();
+            app.builds[0].custom = false;
+        }
+        let preview = app
+            .key(KeyCode::Char(if templates { 't' } else { 'i' }))
+            .unwrap();
+        run_job(&mut app, preview).await;
+        let screen = compact(&app);
+        for text in [
+            "Archive size: 1.5 MiB",
+            "Cache space available",
+            "Destination space available",
+            "▶ [ Cancel ]",
+        ] {
+            assert!(screen.contains(text), "{text}\n{screen}");
+        }
+        assert!(!app.paths.downloads().exists());
+        let job = app.update(Msg::Accept).unwrap();
+        app.begin(&job);
+        for (phase, label) in [
+            (Progress::Bytes(10, Some(20)), "Downloading…"),
+            (Progress::Extract(10, 20), "Extracting…"),
+            (Progress::Hash("editor".into(), 10, 20), "Verifying…"),
+        ] {
+            app.progress = Some(phase);
+            let screen = compact(&app);
+            assert_eq!(screen.matches(label).count(), 2, "{screen}");
+            assert!(screen.contains("[q] Quit (waits for active job)"));
+            assert!(!screen.contains("[Enter/i] Install"));
+            assert!(app.key(KeyCode::Enter).is_none());
+            assert!(app.key(KeyCode::Char('d')).is_none() && app.modal.is_none());
+        }
+        app.finish(job, Err(anyhow::anyhow!("test")));
+    }
+    Ok(())
+}
+
+#[tokio::test]
+async fn enter_preserves_managed_files_default_and_archives() -> Result<()> {
+    use std::fs;
+    let (_tmp, paths) = fixture()?;
+    let id = "4.8-stable";
+    let dir = paths.versions().join(id);
+    let binary = dir.join("engine/editor");
+    fs::create_dir_all(binary.parent().unwrap())?;
+    fs::write(&binary, "editor")?;
+    Build {
+        id: id.into(),
+        binary: binary.clone(),
+        custom: false,
+        templates: paths.folder(id),
+        engine: crate::core::Receipt {
+            archive: None,
+            installed: String::new(),
+            sha512: String::new(),
+        },
+        template_receipt: None,
+    }
+    .write(&dir)?;
+    paths.select(id, false)?;
+    fs::write(paths.cwd.join(".godot-version"), "4.8")?;
+    fs::create_dir_all(paths.downloads())?;
+    let zip = paths.downloads().join("Godot_v4.8.zip");
+    fs::File::create(&zip)?.set_len(1 << 20)?;
+    fs::write(paths.downloads().join("unrelated.zip"), "unused")?;
+    let mut app = App::new(paths);
+    let mut runtime = test_runtime();
+    for (key, expected) in [
+        ('d', "Delete managed editor"),
+        ('c', "Clear download cache"),
+    ] {
+        if let Some(job) = app.key(KeyCode::Char(key)) {
+            run_job(&mut app, job).await;
+        }
+        let screen = render_test(&app, &mut runtime, 80).join("\n");
+        assert!(
+            screen.contains(expected) && screen.contains("▶ [ Cancel ]"),
+            "{screen}"
+        );
+        if key == 'd' {
+            assert_eq!(screen.matches(expected).count(), 2);
+            assert!(
+                screen.contains("Global Default: will be cleared")
+                    && screen.contains("pins will remain")
+            );
+        } else {
+            assert!(screen.contains("1.0 MiB (1048576 bytes)"));
+        }
+        let key = CtEvent::Key(event::KeyEvent::from(KeyCode::Enter));
+        let EventResult::Emit(msg) = runtime.handle_event(key, &app) else {
+            panic!("Enter did not activate Cancel")
+        };
+        assert!(app.update(msg).is_none() && app.modal.is_none());
+    }
+    assert!(binary.exists() && zip.exists());
+    assert_eq!(app.paths.global()?.as_deref(), Some(id));
+    Ok(())
+}
+
+#[test]
+fn cached_pin_recovery_requires_a_matching_build_and_edition() -> Result<()> {
+    let (_tmp, paths) = fixture()?;
+    let id = "4.8-stable";
+    let pin = paths.cwd.join(".godot-version");
+    let catalog = serde_json::json!([{"tag_name":id,"assets":[{
+        "name":github::filename(id,false)?,
+        "browser_download_url":"https://example.invalid"
+    }]}]);
+    crate::core::paths::save(&paths.cache().join("releases.json"), catalog.to_string())?;
+    std::fs::write(&pin, id)?;
+    let mut app = App::new(paths);
+    assert!(compact(&app).contains("Matching build in Available Releases"));
+    std::fs::write(&pin, format!("{id}-mono"))?;
+    app.refresh();
+    assert!(compact(&app).contains("[r] Register again"));
+    Ok(())
+}
+
+#[test]
+fn clipped_input_marks_both_edges_and_full_paths_scroll() -> Result<()> {
+    let (_tmp, paths) = fixture()?;
+    let mut app = App::new(paths);
+    let mut runtime = test_runtime();
+    app.open(Modal::Register);
+    app.inputs[1] = InputState::new(format!("/root/{}/editor", "long-path/".repeat(15)));
+    app.focus = FocusState::intent(["dialog", REGISTER_FIELDS[1]]);
+    for _ in 0..76 {
+        render_test(&app, &mut runtime, 80);
+        let event = CtEvent::Key(event::KeyEvent::from(KeyCode::Left));
+        if let EventResult::Emit(msg) = runtime.handle_event(event, &app) {
+            app.update(msg);
+        }
+    }
+    let view = compact(&app);
+    assert!(
+        view.lines().any(|row| row.matches('…').count() == 2),
+        "{view}"
+    );
+    app.focus = FocusState::intent(["dialog", REGISTER_FIELDS[2]]);
+    let view = compact(&app);
+    assert!(
+        view.lines()
+            .any(|row| row.contains("/root/") && row.contains("…") && row.contains("/editor")),
+        "{view}"
+    );
+    app.update(Msg::Close);
+    app.conflict = Some(format!("/root/{}/godot", "long-path/".repeat(80)).into());
+    app.open(Modal::Conflict);
+    for _ in 0..16 {
+        render_test(&app, &mut runtime, 80);
+        let event = CtEvent::Key(event::KeyEvent::from(KeyCode::Down));
+        if let EventResult::Emit(msg) = runtime.handle_event(event, &app) {
+            app.update(msg);
+        }
+    }
+    assert!(compact(&app).contains("/godot"));
     Ok(())
 }

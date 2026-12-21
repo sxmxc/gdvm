@@ -7,7 +7,7 @@ use crate::{
         Build,
         github::Channel,
         installer::Progress,
-        paths::{Paths, ThemeChoice},
+        paths::{Paths, PinReferences, ThemeChoice},
     },
     ui,
 };
@@ -21,7 +21,7 @@ use crossterm::{
 };
 use ratatui::{Terminal, backend::CrosstermBackend};
 use ratcn::{
-    InputState, Toast, ToasterState,
+    InputState,
     runtime::{Event, EventResult, FocusState, ModalState, Ratcn},
 };
 use std::{
@@ -29,7 +29,7 @@ use std::{
     io::stdout,
     time::{Duration, Instant},
 };
-use tachyonfx::EffectManager;
+use std::{path::PathBuf, time::SystemTime};
 use tokio::{sync::mpsc, task::JoinHandle};
 
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
@@ -80,10 +80,17 @@ pub enum Modal {
     Delete,
     Filter,
     Conflict,
+    Pin,
+    Unpin,
+    Paths,
+    Download,
 }
 impl Modal {
     pub fn confirmation(self) -> bool {
-        matches!(self, Self::Delete | Self::Clear | Self::Conflict)
+        matches!(
+            self,
+            Self::Delete | Self::Clear | Self::Conflict | Self::Pin | Self::Unpin | Self::Download
+        )
     }
 }
 
@@ -97,9 +104,28 @@ pub enum Msg {
     Command(bool),
     Move(usize, usize),
     Edit(usize, InputState),
+    ScrollDialog(u16),
     Close,
     Accept,
 }
+pub const REGISTER_FIELDS: [&str; 3] = [
+    "Version ID",
+    "Executable path",
+    "Template directory (optional)",
+];
+
+#[derive(Default)]
+pub struct Filter {
+    pub query: String,
+    pub flavor: Flavor,
+}
+
+pub struct Notice {
+    pub message: String,
+    pub error: bool,
+    since: Instant,
+}
+
 pub struct App {
     pub paths: Paths,
     pub builds: Vec<Build>,
@@ -109,8 +135,19 @@ pub struct App {
     pub form: settings::Form,
     pub row: usize,
     pub scroll: usize,
-    pub filter: String,
-    pub flavor: Flavor,
+    filters: [Filter; 2],
+    pub catalog_time: Option<SystemTime>,
+    pub catalog_failed: bool,
+    pub pin_dir: Option<PathBuf>,
+    pub pin_raw: Option<String>,
+    cached_official: bool,
+    pub references: Option<PinReferences>,
+    pub conflict: Option<PathBuf>,
+    pub preview: Option<job::Preview>,
+    pub dialog_error: Option<(usize, String)>,
+    pub dialog_scroll: u16,
+    active: Option<Job>,
+    pub quitting: bool,
     pub activity: VecDeque<String>,
     pub log_offset: Option<usize>,
     pub operation: String,
@@ -124,9 +161,7 @@ pub struct App {
     pub inputs: [InputState; 3],
     pub progress: Option<Progress>,
     pub checks: HashMap<String, String>,
-    pub toasts: ToasterState<'static>,
-    pub since: Instant,
-    pub effects: EffectManager<()>,
+    pub notice: Option<Notice>,
 }
 impl App {
     pub fn new(mut paths: Paths) -> Self {
@@ -140,8 +175,19 @@ impl App {
             page: Page::Installed,
             row: 0,
             scroll: 0,
-            filter: String::new(),
-            flavor: Flavor::All,
+            filters: Default::default(),
+            catalog_time: None,
+            catalog_failed: false,
+            pin_dir: None,
+            pin_raw: None,
+            cached_official: false,
+            references: None,
+            conflict: None,
+            preview: None,
+            dialog_error: None,
+            dialog_scroll: 0,
+            active: None,
+            quitting: false,
             activity: VecDeque::new(),
             log_offset: None,
             operation: String::new(),
@@ -155,9 +201,7 @@ impl App {
             inputs: Default::default(),
             progress: None,
             checks: Default::default(),
-            toasts: Default::default(),
-            since: Instant::now(),
-            effects: Default::default(),
+            notice: None,
         };
         app.refresh();
         app.select_preferred();
@@ -166,19 +210,77 @@ impl App {
         }
         app
     }
+    pub fn theme(&self) -> ThemeChoice {
+        if self.page == Page::Settings {
+            self.form.theme
+        } else {
+            self.paths.settings.theme
+        }
+    }
+    pub fn filter(&self) -> &Filter {
+        &self.filters[usize::from(self.page == Page::Available)]
+    }
+    fn filter_mut(&mut self) -> &mut Filter {
+        &mut self.filters[usize::from(self.page == Page::Available)]
+    }
+    pub fn missing_pin(&self) -> bool {
+        self.local
+            .as_ref()
+            .is_some_and(|id| !self.builds.iter().any(|b| &b.id == id))
+    }
+    pub fn missing_custom(&self) -> bool {
+        self.missing_pin()
+            && !self.cached_official
+            && !self
+                .releases
+                .iter()
+                .any(|id| Some(id) == self.local.as_ref())
+    }
+    pub fn can_unpin(&self) -> bool {
+        self.pin_dir.as_ref() == Some(&self.paths.cwd)
+    }
+    pub fn editing(&self) -> bool {
+        self.page == Page::Settings
+            && settings::FIELDS
+                .iter()
+                .any(|id| self.focus.contains_path([*id]))
+    }
+    pub fn settings_traversal(&self) -> bool {
+        self.page == Page::Settings && !self.focus.contains_path(["channel"])
+    }
+    pub fn stage(&self, id: &str) -> Option<&'static str> {
+        match self.active.as_ref()? {
+            Job::Verify(target) if target == id => Some("Verifying…"),
+            Job::Engine(target) | Job::Templates(target) if target == id => {
+                Some(match self.progress.as_ref()? {
+                    Progress::Bytes(..) => "Downloading…",
+                    Progress::Extract(..) | Progress::Stage("Extracting and hashing files") => {
+                        "Extracting…"
+                    }
+                    Progress::Hash(..)
+                    | Progress::Stage(
+                        "Checking archive SHA-512"
+                        | "Checking cache"
+                        | "Comparing existing templates",
+                    ) => "Verifying…",
+                    _ => "Preparing…",
+                })
+            }
+            _ => None,
+        }
+    }
     fn select_preferred(&mut self) {
-        let Some(id) = self.local.as_deref().or(self.global.as_deref()) else {
-            return;
+        let preferred = if self.missing_pin() {
+            self.global.as_ref()
+        } else {
+            self.local.as_ref().or(self.global.as_ref())
         };
-        if let Some(row) = self.ids().iter().position(|&item| item == id) {
+        if let Some(row) = self
+            .ids()
+            .iter()
+            .position(|&id| Some(id) == preferred.map(String::as_str))
+        {
             self.row = row;
-        } else if !self.builds.iter().any(|b| b.id == id) {
-            self.report(
-                format!(
-                    "{id} is not installed. Choose a build or install it from Available Releases."
-                ),
-                true,
-            );
         }
     }
     fn refresh(&mut self) {
@@ -194,23 +296,15 @@ impl App {
             .filter(|b| b.has_templates())
             .map(|b| b.id.clone())
             .collect();
-        // Preserve exact custom IDs before expanding shorthand such as 4.4.
-        let resolve = |id: String| {
-            if self.builds.iter().any(|b| b.id == id) {
-                id
-            } else {
-                crate::core::paths::normalize(&id)
-            }
-        };
-        self.global = self.paths.global()?.map(resolve);
-        self.local = self.paths.local()?.map(resolve);
-        self.cache = self
-            .paths
-            .archives()?
-            .iter()
-            .filter_map(|f| f.metadata().ok())
-            .map(|m| m.len())
-            .sum();
+        self.global = self.paths.global()?.map(|id| self.paths.resolve_id(&id));
+        (self.pin_dir, self.pin_raw) = self.paths.project_pin()?.unzip();
+        self.local = self.pin_raw.as_ref().map(|id| self.paths.resolve_id(id));
+        self.cached_official = self.missing_pin()
+            && self
+                .local
+                .as_deref()
+                .is_some_and(|id| crate::core::github::cached_official(&self.paths, id));
+        self.cache = self.paths.cache_size()?;
         self.row = self.row.min(self.ids().len().saturating_sub(1));
         self.scroll = self.scroll.min(self.row);
         Ok(())
@@ -222,8 +316,8 @@ impl App {
             self.builds.iter().map(|b| b.id.as_str()).collect()
         };
         ids.retain(|id| {
-            id.contains(&self.filter)
-                && match self.flavor {
+            id.contains(&self.filter().query)
+                && match self.filter().flavor {
                     Flavor::All => true,
                     Flavor::Standard => !id.ends_with("-mono"),
                     Flavor::Mono => id.ends_with("-mono"),
@@ -235,15 +329,29 @@ impl App {
         self.ids().get(self.row).copied()
     }
     fn open(&mut self, modal: Modal) {
-        self.toasts = Default::default();
+        self.notice = None;
         self.inputs = Default::default();
+        self.dialog_error = None;
+        self.dialog_scroll = 0;
+        if modal == Modal::Register && self.missing_custom() {
+            self.inputs[0] = InputState::new(self.pin_raw.as_deref().unwrap_or_default());
+        }
         if modal == Modal::Filter {
-            self.inputs[0] = InputState::new(&self.filter)
+            self.inputs[0] = InputState::new(&self.filter().query)
         }
         self.modal = Some(modal);
         self.modals
             .open("dialog", &mut self.focus)
             .expect("single dialog");
+        self.focus = match modal {
+            Modal::Register => FocusState::intent([
+                "dialog",
+                REGISTER_FIELDS[usize::from(self.missing_custom())],
+            ]),
+            Modal::Filter => FocusState::intent(["dialog", "Filter by version"]),
+            Modal::Help | Modal::Paths => FocusState::intent(["dialog", "close"]),
+            _ => FocusState::intent(["dialog", "cancel"]),
+        };
     }
     fn close(&mut self) {
         self.modal = None;
@@ -254,20 +362,18 @@ impl App {
         self.activity.truncate(60);
     }
     fn report(&mut self, message: String, error: bool) {
-        let toast = if error {
-            Toast::error(message.clone())
-        } else {
-            Toast::success(message.clone())
-        };
         self.log(format!("{}  {message}", if error { "ERROR" } else { "OK" }));
-        self.toasts = Default::default();
-        self.toasts
-            .push(toast.duration(Duration::from_secs(4)), self.since.elapsed());
+        self.notice = Some(Notice {
+            message,
+            error,
+            since: Instant::now(),
+        });
     }
     fn begin(&mut self, job: &Job) {
-        self.toasts = Default::default();
+        self.notice = None;
+        self.active = Some(job.clone());
         self.operation = job.label();
-        self.progress = Some(if matches!(job, Job::Releases(_)) {
+        self.progress = Some(if matches!(job, Job::Releases(..)) {
             Progress::Releases
         } else {
             self.log(format!("…  {}", self.operation));
@@ -276,7 +382,8 @@ impl App {
     }
     fn finish(&mut self, job: Job, result: Result<Outcome>) {
         self.progress = None;
-        if matches!(job, Job::Releases(channel) if channel != self.channel) {
+        self.active = None;
+        if matches!(job, Job::Releases(channel,_) if channel != self.channel) {
             return;
         }
         if let Job::Verify(id) = &job {
@@ -286,15 +393,64 @@ impl App {
             );
         }
         match result {
-            Err(e) => self.report(format!("{} · {e:#}", job.label()), true),
+            Err(e) => {
+                match job {
+                    Job::Releases(..) => self.catalog_failed = true,
+                    Job::Register { .. } => {
+                        use crate::core::RegistrationField;
+                        let i = match e.downcast_ref::<RegistrationField>() {
+                            Some(RegistrationField::Binary) => 1,
+                            Some(RegistrationField::Templates) => 2,
+                            None => 0,
+                        };
+                        self.registration_error(i, format!("{e:#}"));
+                    }
+                    Job::Preview { .. } if self.modal == Some(Modal::Download) => self.close(),
+                    Job::InspectRemoval { .. } if self.modal == Some(Modal::Delete) => self.close(),
+                    _ => (),
+                }
+                let detail = format!("{} · {e:#}", job.label());
+                if matches!(job, Job::Register { .. } | Job::Releases(..)) {
+                    // These errors already have a persistent inline message.
+                    self.log(format!("ERROR  {detail}"));
+                } else {
+                    self.report(detail, true);
+                }
+            }
             Ok(outcome) => {
                 let message = match outcome {
-                    Outcome::Releases(ids) => {
-                        self.releases = ids;
+                    Outcome::Removal { global, references } => {
+                        if self.modal == Some(Modal::Delete) {
+                            self.global = global;
+                            self.references = Some(references);
+                        }
+                        return;
+                    }
+                    Outcome::Preview(preview) => {
+                        if self.modal == Some(Modal::Download) {
+                            self.preview = Some(preview);
+                        }
+                        return;
+                    }
+                    Outcome::Releases(catalog) => {
+                        self.catalog_failed = catalog.warning.is_some();
+                        if let Some(error) = catalog.warning {
+                            self.log(format!("ERROR  Refresh releases · {error}"));
+                        }
+                        self.catalog_time = Some(catalog.timestamp);
+                        if let Some(id) = &self.local
+                            && crate::core::github::channel(id)
+                                .eq_ignore_ascii_case(self.channel.label())
+                        {
+                            self.cached_official = catalog.ids.contains(id);
+                        }
+                        self.releases = catalog.ids;
                         self.row = self.row.min(self.ids().len().saturating_sub(1));
                         return;
                     }
                     Outcome::Changed => match &job {
+                        Job::Select { id, local: true } => format!("Pinned {id} to this folder."),
+                        Job::Unpin => "Removed this folder’s pin.".into(),
                         Job::Launch(id) => format!("Started {id}"),
                         _ => format!("{} complete", job.label()),
                     },
@@ -305,6 +461,8 @@ impl App {
                 self.report(message, false);
                 self.refresh();
                 if let Job::Register { id, .. } = job {
+                    self.close();
+                    self.focus = FocusState::intent(["builds"]);
                     self.page = Page::Installed;
                     self.clear_filters();
                     self.row = self.builds.iter().position(|b| b.id == id).unwrap_or(0);
@@ -314,8 +472,7 @@ impl App {
         }
     }
     fn clear_filters(&mut self) {
-        self.filter.clear();
-        self.flavor = Flavor::All;
+        *self.filter_mut() = Filter::default();
         self.row = 0;
         self.scroll = 0;
     }
@@ -323,10 +480,6 @@ impl App {
         match msg {
             Msg::Focus(f) => self.focus = f,
             Msg::Tab(tab) => {
-                self.effects = EffectManager::default();
-                if self.page == Page::Settings && tab != Page::Settings {
-                    self.form.theme = self.paths.settings.theme;
-                }
                 self.page = tab;
                 self.focus = if tab == Page::Settings {
                     FocusState::intent(["channel"])
@@ -338,8 +491,8 @@ impl App {
                 if tab == Page::Installed {
                     self.select_preferred();
                 }
-                if tab == Page::Available && self.progress.is_none() && self.releases.is_empty() {
-                    return Some(Job::Releases(self.channel));
+                if tab == Page::Available && self.progress.is_none() && self.needs_catalog() {
+                    return Some(Job::Releases(self.channel, false));
                 }
             }
             Msg::Action(key) => {
@@ -348,7 +501,18 @@ impl App {
                 }
                 return self.key(KeyCode::Char(key));
             }
-            Msg::Setting(i, value) => self.form.fields[i] = value,
+            Msg::Setting(i, value) => {
+                if self
+                    .form
+                    .error
+                    .as_ref()
+                    .is_some_and(|(field, _)| *field == i)
+                    && self.form.fields[i].value() != value.value()
+                {
+                    self.form.error = None;
+                }
+                self.form.fields[i] = value;
+            }
             Msg::Command(value) => self.form.command = value,
             Msg::Channel(i) => self.form.channel = Channel::ALL[i],
             Msg::Theme(i) => self.form.theme = ThemeChoice::ALL[i],
@@ -357,44 +521,95 @@ impl App {
                 self.scroll = offset;
             }
             Msg::Edit(i, value) => {
+                if self
+                    .dialog_error
+                    .as_ref()
+                    .is_some_and(|(field, _)| *field == i)
+                    && self.inputs[i].value() != value.value()
+                {
+                    self.dialog_error = None;
+                }
                 self.inputs[i] = value;
-                self.toasts = Default::default();
+                self.notice = None;
             }
-            Msg::Close => self.close(),
+            Msg::ScrollDialog(row) => self.dialog_scroll = row,
+            Msg::Close => {
+                if let Some(Job::InspectRemoval { cancelled, .. }) = &self.active {
+                    cancelled.store(true, std::sync::atomic::Ordering::Relaxed);
+                }
+                if self.modal == Some(Modal::Conflict) {
+                    self.form.command = false;
+                }
+                self.close();
+            }
             Msg::Accept => {
                 let modal = self.modal?;
-                if modal == Modal::Register
-                    && (self.inputs[0].value().trim().is_empty()
-                        || self.inputs[1].value().trim().is_empty())
-                {
-                    self.report("Enter a version ID and executable path".into(), true);
+                if self.pending_confirmation() {
+                    return None;
+                }
+                if modal == Modal::Register {
+                    let [id, binary, templates] = self
+                        .inputs
+                        .each_ref()
+                        .map(|field| field.value().trim().to_owned());
+                    if id.is_empty() {
+                        self.registration_error(0, "Enter a version ID".into());
+                    } else if let Err(e) = crate::core::paths::validate(&id) {
+                        self.registration_error(0, e.to_string());
+                    } else if binary.is_empty() {
+                        self.registration_error(1, "Enter an executable path".into());
+                    } else {
+                        return Some(Job::Register {
+                            id,
+                            binary: binary.into(),
+                            templates: (!templates.is_empty()).then(|| templates.into()),
+                        });
+                    }
                     return None;
                 }
                 self.close();
-                let field = |i: usize| self.inputs[i].value().trim().to_owned();
                 match modal {
-                    Modal::Help => (),
+                    Modal::Help | Modal::Paths => (),
                     Modal::Conflict => self.save_settings(),
                     Modal::Clear => return Some(Job::Clear),
-                    Modal::Delete => {
-                        return Some(Job::Remove(self.selected()?.into()));
+                    Modal::Delete => return Some(Job::Remove(self.selected()?.into())),
+                    Modal::Pin => {
+                        return Some(Job::Select {
+                            id: self.selected()?.into(),
+                            local: true,
+                        });
+                    }
+                    Modal::Unpin => return Some(Job::Unpin),
+                    Modal::Download => {
+                        let p = self.preview.take()?;
+                        return Some(if p.templates {
+                            Job::Templates(p.id)
+                        } else {
+                            Job::Engine(p.id)
+                        });
                     }
                     Modal::Filter => {
-                        self.filter = field(0);
+                        self.filter_mut().query = self.inputs[0].value().trim().to_owned();
                         self.row = 0;
                         self.scroll = 0;
                     }
-                    Modal::Register => {
-                        return Some(Job::Register {
-                            id: field(0),
-                            binary: field(1).into(),
-                            templates: (!field(2).is_empty()).then(|| field(2).into()),
-                        });
-                    }
+                    Modal::Register => unreachable!(),
                 }
             }
         }
         None
+    }
+    fn registration_error(&mut self, i: usize, error: String) {
+        self.dialog_error = Some((i, error));
+        self.focus = FocusState::intent(["dialog", REGISTER_FIELDS[i]]);
+    }
+    fn reset_catalog(&mut self) {
+        self.releases.clear();
+        self.catalog_time = None;
+        self.catalog_failed = false;
+    }
+    fn needs_catalog(&self) -> bool {
+        self.releases.is_empty() && self.catalog_time.is_none() && !self.catalog_failed
     }
     fn save_settings(&mut self) {
         let changed = self.form.command != self.paths.settings.godot_command.is_some();
@@ -402,11 +617,12 @@ impl App {
             Ok(()) => {
                 self.channel = self.form.channel;
                 self.form = settings::Form::new(&self.paths);
-                self.releases.clear();
+                self.focus = FocusState::intent(["channel"]);
+                self.reset_catalog();
                 self.checks.clear();
                 self.report(
                     if changed {
-                        "Saved · open a new terminal".into()
+                        "Settings saved · open a new terminal".into()
                     } else {
                         "Settings saved".into()
                     },
@@ -414,7 +630,17 @@ impl App {
                 );
                 self.refresh();
             }
-            Err(e) => self.report(format!("Save settings · {e:#}"), true),
+            Err(e) => {
+                if let Some(field) = e.downcast_ref::<crate::core::paths::DirectoryField>() {
+                    self.form.error = Some((field.0, e.root_cause().to_string()));
+                    self.focus = FocusState::intent([settings::FIELDS[field.0]]);
+                }
+                if self.form.error.is_some() {
+                    self.log(format!("ERROR  Save settings · {e:#}"));
+                } else {
+                    self.report(format!("Save settings · {e:#}"), true);
+                }
+            }
         }
     }
     fn key(&mut self, key: KeyCode) -> Option<Job> {
@@ -429,11 +655,17 @@ impl App {
                 return None;
             }
             KeyCode::Char('c') if self.progress.is_none() => {
-                self.open(Modal::Clear);
+                match self.paths.cache_size() {
+                    Ok(bytes) => {
+                        self.cache = bytes;
+                        self.open(Modal::Clear);
+                    }
+                    Err(e) => self.report(format!("Cannot measure cache · {e:#}"), true),
+                }
                 return None;
             }
             KeyCode::Char('a') => {
-                self.toasts = Default::default();
+                self.notice = None;
                 self.log_offset = Some(0);
                 return None;
             }
@@ -442,12 +674,18 @@ impl App {
                     KeyCode::Char('s') if self.progress.is_none() => {
                         if self.form.command
                             && self.paths.settings.godot_command.is_none()
-                            && self.paths.other_command().is_some()
+                            && let Some(path) = self.paths.other_command()
                         {
+                            self.conflict = Some(path);
                             self.open(Modal::Conflict);
                         } else {
                             self.save_settings();
                         }
+                    }
+                    KeyCode::Char('d') => {
+                        self.form = settings::Form::new(&self.paths);
+                        self.focus = FocusState::intent(["channel"]);
+                        self.notice = None;
                     }
                     KeyCode::Char('g') => self.form.command = !self.form.command,
                     KeyCode::Char('p') => self.form.channel = self.form.channel.next(),
@@ -458,13 +696,17 @@ impl App {
             }
             KeyCode::Char('p') if self.page == Page::Available => {
                 self.channel = self.channel.next();
-                self.releases.clear();
+                self.reset_catalog();
                 self.row = 0;
                 self.scroll = 0;
                 return self
                     .progress
                     .is_none()
-                    .then_some(Job::Releases(self.channel));
+                    .then_some(Job::Releases(self.channel, false));
+            }
+            KeyCode::Char('P') if self.selected().is_some() => {
+                self.open(Modal::Paths);
+                return None;
             }
             KeyCode::Char('/') => {
                 self.open(Modal::Filter);
@@ -475,7 +717,7 @@ impl App {
                 return None;
             }
             KeyCode::Char('m') => {
-                self.flavor = self.flavor.next();
+                self.filter_mut().flavor = self.filter().flavor.next();
                 self.row = 0;
                 self.scroll = 0;
                 return None;
@@ -486,7 +728,11 @@ impl App {
             return None;
         }
         if key == KeyCode::Char('f') && self.page == Page::Available {
-            return Some(Job::Releases(self.channel));
+            return Some(Job::Releases(self.channel, true));
+        }
+        if key == KeyCode::Char('u') && self.can_unpin() {
+            self.open(Modal::Unpin);
+            return None;
         }
         if key == KeyCode::Char('r') {
             self.open(Modal::Register);
@@ -497,24 +743,50 @@ impl App {
         let installed = build.is_some();
         match key {
             KeyCode::Enter | KeyCode::Char('o') if installed => Some(Job::Launch(id)),
-            KeyCode::Char('i') | KeyCode::Enter if !installed => Some(Job::Engine(id)),
-            KeyCode::Char('t') if build.is_some_and(|b| !b.custom) => Some(Job::Templates(id)),
-            KeyCode::Char('g' | 'u' | 'l') if installed => Some(Job::Select {
-                id,
-                local: key == KeyCode::Char('l'),
-            }),
+            KeyCode::Char('i') | KeyCode::Enter if !installed => self.preview_download(id, false),
+            KeyCode::Char('t')
+                if build.is_some_and(|b| !b.custom && !self.template_ids.contains(&id)) =>
+            {
+                self.preview_download(id, true)
+            }
+            KeyCode::Char('g') if installed => Some(Job::Select { id, local: false }),
+            KeyCode::Char('l') if installed => {
+                self.open(Modal::Pin);
+                None
+            }
             KeyCode::Char('v') if installed => Some(Job::Verify(id)),
             KeyCode::Char('d') if installed => {
+                self.references = None;
                 self.open(Modal::Delete);
-                None
+                Some(Job::InspectRemoval {
+                    id,
+                    cancelled: Default::default(),
+                })
             }
             _ => None,
         }
     }
+    pub fn pending_confirmation(&self) -> bool {
+        match self.modal {
+            Some(Modal::Delete) => self.references.is_none(),
+            Some(Modal::Download) => self.preview.is_none(),
+            _ => false,
+        }
+    }
+    fn preview_download(&mut self, id: String, templates: bool) -> Option<Job> {
+        self.preview = None;
+        self.open(Modal::Download);
+        Some(Job::Preview { id, templates })
+    }
 }
 
 // Ratcn owns the modal's focus order. Route arrows through its Tab traversal.
-fn modal_navigation(key: &mut event::KeyEvent) {
+fn modal_navigation(app: &App, key: &mut event::KeyEvent) {
+    if !app.focus.contains_path(["dialog", "submit"])
+        && !app.focus.contains_path(["dialog", "cancel"])
+    {
+        return;
+    }
     match key.code {
         KeyCode::Left => {
             key.code = KeyCode::BackTab;
@@ -566,9 +838,7 @@ pub async fn start(paths: Paths) -> Result<()> {
     let mut spinner = throbber_widgets_tui::ThrobberState::default();
     let (tx, mut rx) = mpsc::channel(32);
     let mut task: Option<(Job, JoinHandle<Result<Outcome>>)> = None;
-    let mut last = Instant::now();
-    let mut spin = last;
-    let mut fading = false;
+    let mut spin = Instant::now();
     let mut tick = tokio::time::interval(Duration::from_millis(25));
     tick.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
     loop {
@@ -587,63 +857,47 @@ pub async fn start(paths: Paths) -> Result<()> {
             let result = handle.await.unwrap_or_else(|e| Err(e.into()));
             while rx.try_recv().is_ok() {}
             let fetched = match &job {
-                Job::Releases(channel) => Some(*channel),
+                Job::Releases(channel, _) => Some(*channel),
                 _ => None,
             };
             app.finish(job, result);
+            if app.quitting {
+                break;
+            }
             // A tab change or a channel toggle may have arrived while this job ran.
-            if app.page == Page::Available
-                && app.releases.is_empty()
-                && fetched != Some(app.channel)
-            {
-                let next = Job::Releases(app.channel);
+            if app.page == Page::Available && app.needs_catalog() && fetched != Some(app.channel) {
+                let next = Job::Releases(app.channel, false);
                 app.begin(&next);
                 let handle = tokio::spawn(next.clone().run(app.paths.clone(), tx.clone()));
                 task = Some((next, handle));
             }
-            fading = false;
         }
         if spin.elapsed() >= Duration::from_millis(90) {
             spinner.calc_next();
             spin = Instant::now()
         }
-        let now = app.since.elapsed();
-        app.toasts.prune_expired(now);
-        let delta = last.elapsed();
-        last = Instant::now();
-        terminal.draw(|f| {
-            ui::render(f, &app, &mut runtime, &mut spinner);
-            let area = f.area();
-            if app.toasts.is_empty() || app.modal.is_some() || app.log_offset.is_some() {
-                if fading {
-                    app.effects = EffectManager::default();
-                }
-                fading = false;
-                return;
-            }
-            if !fading
-                && app
-                    .toasts
-                    .time_until_next_expiry(now)
-                    .is_some_and(|d| d <= Duration::from_millis(160))
-            {
-                app.effects.add_effect(ui::toast_fade(area, app.form.theme));
-                fading = true;
-            }
-            app.effects
-                .process_effects(delta.into(), f.buffer_mut(), area);
-        })?;
+        if app
+            .notice
+            .as_ref()
+            .is_some_and(|n| n.since.elapsed() >= Duration::from_secs(4))
+        {
+            app.notice = None;
+        }
+        terminal.draw(|f| ui::render(f, &app, &mut runtime, &mut spinner))?;
         if !event::poll(Duration::ZERO)? {
             continue;
         }
         let mut event = event::read()?;
+        if app.quitting || (app.modal == Some(Modal::Register) && task.is_some()) {
+            continue;
+        }
         if let CtEvent::Key(key) = &mut event
             && key.kind != KeyEventKind::Release
         {
             if app.modal.is_some() {
-                modal_navigation(key);
-            } else if key.code == KeyCode::Esc && !app.toasts.is_empty() {
-                app.toasts = Default::default();
+                modal_navigation(&app, key);
+            } else if key.code == KeyCode::Esc && app.notice.is_some() && !app.editing() {
+                app.notice = None;
                 continue;
             }
         }
@@ -662,6 +916,7 @@ pub async fn start(paths: Paths) -> Result<()> {
                     }
                     KeyCode::Up => app.log_offset = Some(offset.saturating_sub(1)),
                     KeyCode::Char('q') if task.is_none() => break,
+                    KeyCode::Char('q') => app.quitting = true,
                     _ => {}
                 }
             }
@@ -672,15 +927,26 @@ pub async fn start(paths: Paths) -> Result<()> {
             && k.kind != KeyEventKind::Release
             && app.modal.is_none()
         {
-            if app.page == Page::Settings && matches!(k.code, KeyCode::Up | KeyCode::Down) {
+            if app.page == Page::Settings
+                && (matches!(k.code, KeyCode::Up | KeyCode::Down)
+                    || (app.settings_traversal()
+                        && matches!(k.code, KeyCode::Tab | KeyCode::BackTab)))
+            {
                 let mut fields = vec!["channel", "theme"];
                 fields.extend(settings::FIELDS);
                 fields.push("command");
+                if matches!(k.code, KeyCode::Tab | KeyCode::BackTab) && app.progress.is_none() {
+                    fields.push("s");
+                    if app.form.dirty(&app.paths) {
+                        fields.push("d");
+                    }
+                    fields.push("c");
+                }
                 let at = fields
                     .iter()
                     .position(|id| app.focus.contains_path([*id]))
                     .unwrap_or(0);
-                let i = if k.code == KeyCode::Down {
+                let i = if matches!(k.code, KeyCode::Down | KeyCode::Tab) {
                     (at + 1) % fields.len()
                 } else {
                     (at + fields.len() - 1) % fields.len()
@@ -688,10 +954,7 @@ pub async fn start(paths: Paths) -> Result<()> {
                 app.focus = FocusState::intent([fields[i]]);
                 continue;
             }
-            let editing = app.page == Page::Settings
-                && settings::FIELDS
-                    .iter()
-                    .any(|id| app.focus.contains_path([*id]));
+            let editing = app.editing();
             if editing && matches!(k.code, KeyCode::Esc | KeyCode::Enter) {
                 app.focus = FocusState::intent(["channel"]);
                 continue;
@@ -709,10 +972,14 @@ pub async fn start(paths: Paths) -> Result<()> {
             {
                 app.focus = FocusState::intent(["builds"]);
             }
-            if !editing && k.code == KeyCode::Char('q') && task.is_none() {
-                break;
+            if !editing && k.code == KeyCode::Char('q') {
+                if task.is_none() {
+                    break;
+                }
+                app.quitting = true;
+                continue;
             }
-            if !editing || matches!(k.code, KeyCode::Tab | KeyCode::BackTab) {
+            if !editing {
                 action = app.key(k.code);
             }
             if app.log_offset.is_some() {

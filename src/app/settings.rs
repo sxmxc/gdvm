@@ -14,6 +14,8 @@ pub const FIELDS: [&str; 4] = [
 ];
 
 pub struct Form {
+    original: [String; 4],
+    pub error: Option<(usize, String)>,
     pub fields: [InputState; 4],
     pub command: bool,
     pub status: String,
@@ -28,19 +30,33 @@ impl Form {
             paths.cache(),
             paths.template_root().to_owned(),
         ];
+        let original = std::array::from_fn(|i| {
+            if i == 3 {
+                paths.settings.github_token.clone().unwrap_or_default()
+            } else {
+                paths.display_path(&values[i])
+            }
+        });
         Self {
-            fields: std::array::from_fn(|i| {
-                InputState::new(if i == 3 {
-                    paths.settings.github_token.clone().unwrap_or_default()
-                } else {
-                    paths.display_path(&values[i])
-                })
-            }),
+            fields: original.each_ref().map(InputState::new),
+            original,
+            error: None,
             command: paths.settings.godot_command.is_some(),
             status: paths.command_status(),
             channel: paths.settings.channel,
             theme: paths.settings.theme,
         }
+    }
+
+    pub fn dirty(&self, paths: &Paths) -> bool {
+        self.command != paths.settings.godot_command.is_some()
+            || self.channel != paths.settings.channel
+            || self.theme != paths.settings.theme
+            || self
+                .fields
+                .iter()
+                .zip(&self.original)
+                .any(|(field, old)| field.value() != old)
     }
 
     pub fn save(&self, paths: &mut Paths) -> Result<()> {

@@ -5,7 +5,7 @@ pub mod paths;
 pub mod verifier;
 
 use anyhow::{Context, Result, ensure};
-use paths::{Paths, normalize, save, validate};
+use paths::{Paths, save, validate};
 use serde::{Deserialize, Serialize};
 use std::{
     fs,
@@ -37,15 +37,24 @@ impl Build {
         save(&dir.join("manifest.json"), serde_json::to_vec_pretty(self)?)
     }
 }
+#[derive(Debug)]
+pub enum RegistrationField {
+    Binary,
+    Templates,
+}
+impl std::fmt::Display for RegistrationField {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str(match self {
+            Self::Binary => "Executable",
+            Self::Templates => "Templates",
+        })
+    }
+}
+
 impl Paths {
     pub fn load(&self, id: &str) -> Result<Build> {
         validate(id)?;
-        let dir = self.versions().join(id);
-        let id = if dir.exists() {
-            id.to_owned()
-        } else {
-            normalize(id)
-        };
+        let id = self.resolve_id(id);
         let file = self.versions().join(&id).join("manifest.json");
         let mut build: Build = serde_json::from_slice(
             &fs::read(&file)
@@ -74,25 +83,30 @@ impl Paths {
     }
     pub fn register(&self, id: &str, binary: &Path, templates: Option<&Path>) -> Result<()> {
         validate(id)?;
-        let binary = binary.canonicalize()?;
-        ensure!(binary.is_file(), "Expected a binary file");
-        let templates = templates.map(Path::canonicalize).transpose()?;
-        let template_receipt =
-            templates
-                .as_deref()
-                .map(verifier::tree)
-                .transpose()?
-                .map(|sha512| Receipt {
-                    archive: None,
-                    sha512: String::new(),
-                    installed: sha512,
-                });
+        let binary = binary.canonicalize().context(RegistrationField::Binary)?;
+        if !binary.is_file() {
+            return Err(anyhow::anyhow!("Expected a file")).context(RegistrationField::Binary);
+        }
+        let templates = templates
+            .map(Path::canonicalize)
+            .transpose()
+            .context(RegistrationField::Templates)?;
+        let template_receipt = templates
+            .as_deref()
+            .map(verifier::tree)
+            .transpose()
+            .context(RegistrationField::Templates)?
+            .map(|sha512| Receipt {
+                archive: None,
+                sha512: String::new(),
+                installed: sha512,
+            });
         let build = Build {
             id: id.into(),
             engine: Receipt {
                 archive: None,
                 sha512: String::new(),
-                installed: verifier::file(&binary)?,
+                installed: verifier::file(&binary).context(RegistrationField::Binary)?,
             },
             binary,
             custom: true,
@@ -152,7 +166,10 @@ impl Paths {
         let build = self.load(id)?;
         let dir = self.versions().join(&build.id);
         ensure!(!dir.is_symlink(), "Refusing to delete a linked version");
-        if self.global()?.as_deref() == Some(&build.id) {
+        if self
+            .global()?
+            .is_some_and(|raw| self.resolve_id(&raw) == build.id)
+        {
             self.set_global(None)?
         }
         if build.custom {

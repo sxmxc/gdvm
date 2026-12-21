@@ -9,7 +9,6 @@ description = "Godot version and export template manager"
 crossterm = "0.29.0"
 ratatui = { version = "0.30.2", default-features = false, features = ["layout-cache", "std", "crossterm"] }
 ratcn = { version = "0.2.0", features = ["crossterm"] }
-tachyonfx = "0.25.3"
 throbber-widgets-tui = "0.11.1"
 anyhow = "1"
 clap = { version = "4", features = ["derive"] }
@@ -47,6 +46,9 @@ opt-level = 3
 [profile.dev.package.zip]
 opt-level = 3
 
+[target."cfg(unix)".dependencies]
+rustix = { version = "1", features = ["fs"] }
+
 [target."cfg(windows)".dependencies]
 winreg = "0.55"
-windows-sys = { version = "0.59", features = ["Win32_UI_WindowsAndMessaging"] }
+windows-sys = { version = "0.59", features = ["Win32_UI_WindowsAndMessaging", "Win32_Storage_FileSystem"] }

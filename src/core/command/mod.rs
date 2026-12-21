@@ -57,6 +57,7 @@ impl Paths {
         let path = env::var_os("PATH").unwrap_or_default();
         env::split_paths(&path)
             .find_map(|dir| platform::find(&dir))
+            .and_then(|path| std::path::absolute(path).ok())
             .filter(|p| *p != self.command_path())
     }
 

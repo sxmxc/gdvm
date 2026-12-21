@@ -9,7 +9,7 @@ Run `gdvm`, select an installed editor with **↑** or **↓**, and press **Ente
 
 ![Installed tab showing Godot 4.4.1 active for the Harbor project and 4.5 set as the global default](docs/screenshots/installed.png)
 
-The arrow **▶** marks your selection. The star **★** marks the build gdvm picks for this folder. In the example above, Harbor uses Godot 4.4.1 while the global default is 4.5.
+The arrow **▶** marks your selection. The star **★** marks the project pin. In the example above, Harbor uses Godot 4.4.1 while the global default is 4.5.
 
 ## Install gdvm
 
@@ -31,6 +31,8 @@ curl --proto '=https' --tlsv1.2 -LsSf https://github.com/sxmxc/gdvm/releases/lat
 
 Open a new terminal and run `gdvm`.
 
+From a local checkout with a built binary, run `./target/release/gdvm` or `./target/debug/gdvm` directly.
+
 ### Update gdvm
 
 If you used the shell or PowerShell installer, close gdvm and run `gdvm-update` in a terminal. The [cargo-dist updater](https://axodotdev.github.io/cargo-dist/book/reference/config.html#install-updater) checks for a newer gdvm release and installs it. Your Godot editors and project pins stay in place.
@@ -41,14 +43,14 @@ If you downloaded the Windows ZIP, extract the [latest Windows release](https://
 
 1. Run `gdvm` and press **Tab** to open **Available Releases**.
 2. Press **m** to cycle through all builds, Standard, and .NET/Mono. For a C# project, choose .NET/Mono.
-3. Press **/**, type a version such as `4.5`, and press **Enter** to search. Press **Enter** on an available build to install it.
-4. Once the installation finishes, press **Enter** again or click **Launch**. Press **t** if you also need the matching export templates.
+3. Press **/**, type a version such as `4.5`, and press **Enter** to search. Press **Enter** on an available build to review the archive size and free space, then **y** to install it.
+4. Once the installation finishes, press **Enter** again or click **Launch**. Press **t** to review the matching export template download and **y** to confirm.
 
 If the current folder or one of its parents contains `project.godot`, gdvm opens the nearest project in the editor. Otherwise, Godot opens its Project Manager. You can quit gdvm with **q** and keep working in Godot.
 
 ![Available Releases filtered to .NET/Mono, with 4.5.1 ready to install and 4.5 missing its export templates](docs/screenshots/available.png)
 
-Here the selected build is `4.5.1-stable-mono`. The `-mono` suffix identifies the .NET edition. The row below shows an installed editor with **TPL: —**, which means its export templates are missing. Select it and press **t** to install them. **TPL: OK** indicates that templates are present.
+Here the selected build is `4.5.1-stable-mono`. The `-mono` suffix identifies the .NET edition. The inspector shows whether export templates are installed or missing.
 
 ### Navigate the release table
 
@@ -59,21 +61,24 @@ Here the selected build is `4.5.1-stable-mono`. The `-mono` suffix identifies th
 | **PgUp** / **PgDn** | Move one page at a time. |
 | **Home** / **End** | Jump to the first or last matching build. |
 | **p** | Switch between Stable, RC (release candidate), and Beta. The tab count covers both editions of the selected channel. |
+| **P** (Shift+p) | Show full editor, template, and pin paths. Scroll with **↑** and **↓**. |
 | **Esc** | Dismiss a notification or clear the search and edition filters. |
 | **?** | Show keyboard shortcuts. Press **Esc** to return. |
 | **a** | Open recent activity and errors. Scroll with **↑** and **↓**, then press **Esc** to return. |
 
-If the release list fails to load, press **f** in **Available Releases** to try again.
+Installed and Available Releases keep separate searches and edition filters. If the release list fails to load, press **f** in **Available Releases** to try again.
 
 ## Pin a project to a Godot version
 
-Select an installed editor and press **g** (**Set Global**) to make it the default selection. For example, you might use Godot 4.5 for most projects but need 4.4.1 for Harbor.
+Select an installed editor and press **g** (**Default**) to make it the default selection. For example, you might use Godot 4.5 for most projects but need 4.4.1 for Harbor.
 
 1. Open gdvm from Harbor's project folder.
-2. On **Installed**, select `4.4.1-stable` and press **l** (**Pin Local**, lowercase L). gdvm writes the build ID to `.godot-version` in the folder shown at the top of the screen.
+2. On **Installed**, select `4.4.1-stable` and press **l** (**Pin here**, lowercase L). Check the exact `.godot-version` destination and press **y** to write the pin.
 3. Press **Enter** to open Harbor. The next time you run gdvm from this folder or a subfolder, it highlights 4.4.1.
 
-The nearest `.godot-version` takes precedence over your global default. You can still launch another editor without changing the pin. Remove the file to use the parent folder's pin or the global default again.
+The nearest `.godot-version` takes precedence over your global default. You can still launch another editor without changing the pin. Press **u** and confirm to remove this folder's pin and use the parent folder's pin or the global default again. For an inherited pin, open gdvm in the source directory shown in the header to remove it.
+
+If the header marks a project pin **MISSING**, launching the labeled fallback leaves the pin unchanged. For a missing custom build, **r** opens registration with its ID filled in.
 
 Commit `.godot-version` to share the pin with your team. Each developer needs to install that build locally.
 
@@ -94,13 +99,13 @@ Press **r** on **Installed**. Give the build a unique ID, enter the path to its 
 
 ![Register custom build with the nightly executable entered and the Register button focused](docs/screenshots/register.png)
 
-In a dialog, **Tab** and **Shift+Tab** move between fields and buttons. **→** and **←** do the same. Press **Enter** to submit a field or activate the focused button. **Esc** cancels. In confirmation dialogs you can also press **y** to confirm or **n** to cancel.
+In a dialog, **Tab** and **Shift+Tab** move between fields and buttons. **←** and **→** move the caret in text fields and switch focus on buttons. Press **Enter** to submit a field or activate the focused button. **Esc** cancels. Confirmation dialogs start on **Cancel**. Press **y** to confirm or **n** to cancel.
 
 ## Settings
 
 Open **Settings** with **Tab**. Press **p** to choose the channel gdvm opens on startup. The default is **Stable**.
 
-Click a field or use **↑** and **↓** to edit it. Press **Enter** or **Esc** to leave the field. Press **s** before switching views to save your preferences to `~/.gdvm/config.toml`.
+Click a field or use **↑** and **↓** to edit it. Press **Enter** or **Esc** to leave the field. Drafts survive view changes. Press **s** to save all changes to `~/.gdvm/config.toml` or **d** to discard them.
 
 ![Settings with Enable godot command turned off and the default Linux directories](docs/screenshots/settings.png)
 
@@ -128,10 +133,10 @@ Select a preview to see it at full size.
 
 ### Run Godot from a terminal
 
-If you use Godot in scripts or from another editor, turn on **Enable godot command** in **Settings**. It's off by default. You can always launch an editor directly from gdvm.
+If you use Godot in scripts or from another editor, turn on **Enable godot shim command** in **Settings**. It's off by default. You can always launch an editor directly from gdvm.
 
 1. On **Installed**, select your preferred editor and press **g** to set a global default.
-2. In **Settings**, press **g** to toggle **Enable godot command**, then **s** to save. If another `godot` command is on your PATH, gdvm asks before continuing.
+2. In **Settings**, press **g** to toggle **Enable godot shim command**, then **s** to save. If another `godot` command is on your PATH, gdvm asks before continuing.
 3. Open a new terminal in your project folder and run `godot --version`. To open the project, run `godot --editor`.
 
 The command uses the nearest `.godot-version` or, if there's no pin, your global default. A missing pinned build produces an error. Arguments and exit codes pass through to Godot.
