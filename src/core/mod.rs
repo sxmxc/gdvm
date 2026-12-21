@@ -1,3 +1,4 @@
+pub mod command;
 pub mod github;
 pub mod installer;
 pub mod paths;

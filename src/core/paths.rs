@@ -22,6 +22,7 @@ struct Config {
 #[derive(Default, Clone, Deserialize, Serialize)]
 #[serde(default)]
 pub struct Settings {
+    pub godot_command: Option<super::command::Installation>,
     pub versions_dir: Option<PathBuf>,
     pub cache_dir: Option<PathBuf>,
     pub templates_dir: Option<PathBuf>,
@@ -95,6 +96,15 @@ impl Paths {
             cwd: std::env::current_dir()?,
         })
     }
+    pub fn display_path(&self, path: &Path) -> String {
+        if let Some(home) = self.root.parent()
+            && let Ok(relative) = path.strip_prefix(home)
+        {
+            return format!("~/{}", relative.display());
+        }
+        path.display().to_string()
+    }
+
     pub fn versions(&self) -> PathBuf {
         self.settings
             .versions_dir
@@ -113,7 +123,7 @@ impl Paths {
             .as_deref()
             .unwrap_or(&self.templates)
     }
-    pub fn save_settings(&mut self, settings: Settings) -> Result<()> {
+    pub fn save_settings(&mut self, mut settings: Settings, enabled: bool) -> Result<()> {
         for path in [
             &settings.versions_dir,
             &settings.cache_dir,
@@ -132,9 +142,13 @@ impl Paths {
                 path.display()
             );
         }
-        self.write_config(&Config {
-            default: self.global()?,
-            settings: settings.clone(),
+        let default = self.global()?;
+        self.configure_command(enabled, |command| {
+            settings.godot_command = command;
+            self.write_config(&Config {
+                default,
+                settings: settings.clone(),
+            })
         })?;
         self.settings = settings;
         Ok(())

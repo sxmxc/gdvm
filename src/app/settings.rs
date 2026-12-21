@@ -12,6 +12,8 @@ pub const FIELDS: [&str; 4] = [
 
 pub struct Form {
     pub fields: [InputState; 4],
+    pub command: bool,
+    pub status: String,
     pub previews: bool,
 }
 
@@ -27,9 +29,11 @@ impl Form {
                 InputState::new(if i == 3 {
                     paths.settings.github_token.clone().unwrap_or_default()
                 } else {
-                    values[i].display().to_string()
+                    paths.display_path(&values[i])
                 })
             }),
+            command: paths.settings.godot_command.is_some(),
+            status: paths.command_status(),
             previews: paths.settings.include_prereleases,
         }
     }
@@ -41,7 +45,9 @@ impl Form {
                 return Ok(None);
             }
             let path = if let Some(rel) = text.strip_prefix("~/") {
-                dirs::home_dir()
+                paths
+                    .root
+                    .parent()
                     .context("Missing home directory")?
                     .join(rel)
             } else {
@@ -50,12 +56,16 @@ impl Form {
             Ok((path != default).then_some(path))
         };
         let token = self.fields[3].value().trim();
-        paths.save_settings(Settings {
-            versions_dir: directory(0, paths.root.join("versions"))?,
-            cache_dir: directory(1, paths.root.join("cache"))?,
-            templates_dir: directory(2, paths.templates.clone())?,
-            include_prereleases: self.previews,
-            github_token: (!token.is_empty()).then(|| token.to_owned()),
-        })
+        paths.save_settings(
+            Settings {
+                godot_command: None,
+                versions_dir: directory(0, paths.root.join("versions"))?,
+                cache_dir: directory(1, paths.root.join("cache"))?,
+                templates_dir: directory(2, paths.templates.clone())?,
+                include_prereleases: self.previews,
+                github_token: (!token.is_empty()).then(|| token.to_owned()),
+            },
+            self.command,
+        )
     }
 }

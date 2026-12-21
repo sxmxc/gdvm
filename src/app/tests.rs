@@ -209,7 +209,7 @@ fn settings_round_trip_and_global_preservation() -> Result<()> {
                 "[Enter/i]",
                 "[p] Channel",
                 "[m] Edition",
-                "[g] Set global",
+                "[f] Reload",
                 "DEV",
                 "BETA",
                 "RC",
@@ -280,7 +280,7 @@ fn launch_uses_selection_without_changing_preferences() -> Result<()> {
     paths.select("pinned", true)?;
     let mut app = App::new(paths.clone());
     assert_eq!(app.selected(), Some("pinned"));
-    app.update(Msg::Row(0));
+    app.update(Msg::Move(0, 0));
     assert!(matches!(app.key(KeyCode::Enter), Some(Job::Launch(id)) if id == "alternate"));
     assert!(matches!(app.update(Msg::Action('o')), Some(Job::Launch(id)) if id == "alternate"));
     assert_eq!(paths.local()?.as_deref(), Some("pinned"));
@@ -288,7 +288,7 @@ fn launch_uses_selection_without_changing_preferences() -> Result<()> {
     app.releases = vec!["new".into(), "pinned".into()];
     app.update(Msg::Tab(Page::Available));
     assert!(matches!(app.key(KeyCode::Enter), Some(Job::Engine(id)) if id == "new"));
-    app.update(Msg::Row(1));
+    app.update(Msg::Move(1, 0));
     assert!(matches!(app.key(KeyCode::Enter), Some(Job::Launch(id)) if id == "pinned"));
     app.update(Msg::Tab(Page::Installed));
     assert_eq!(app.selected(), Some("pinned"));
@@ -327,5 +327,162 @@ fn launches_editor_in_nearest_project_or_opens_project_manager() -> Result<()> {
     fs::write(project.join("project.godot"), "")?;
     assert!(paths.launch("test")?.wait()?.success());
     assert_eq!(fs::read_to_string(project.join("args"))?, "--editor");
+    Ok(())
+}
+
+fn render_test(app: &App, runtime: &mut Ratcn<App, Msg>, width: u16) -> Vec<String> {
+    let mut terminal = Terminal::new(TestBackend::new(width, 24)).unwrap();
+    terminal
+        .draw(|f| ui::render(f, app, runtime, &mut Default::default()))
+        .unwrap();
+    terminal
+        .backend()
+        .buffer()
+        .content
+        .chunks(width as usize)
+        .map(|row| row.iter().map(|c| c.symbol()).collect())
+        .collect()
+}
+
+fn test_runtime() -> Ratcn<App, Msg> {
+    Ratcn::new()
+        .focus(|app: &App| &app.focus, Msg::Focus)
+        .modals(|app| &app.modals)
+}
+
+#[test]
+fn modal_focus_and_confirmation_keys() -> Result<()> {
+    let tmp = tempfile::tempdir_in("target")?;
+    let mut app = App::new(Paths {
+        settings: Default::default(),
+        root: tmp.path().join("gdvm"),
+        templates: tmp.path().join("templates"),
+        cwd: tmp.path().to_owned(),
+    });
+    let mut runtime = test_runtime();
+    let mut press = |app: &mut App, code| {
+        render_test(app, &mut runtime, 90);
+        let mut key = event::KeyEvent::from(code);
+        modal_navigation(&mut key);
+        if let EventResult::Emit(msg) = runtime.handle_event(CtEvent::Key(key), app) {
+            return app.update(msg);
+        }
+        None
+    };
+    app.open(Modal::Register);
+    press(&mut app, KeyCode::Char('y'));
+    press(&mut app, KeyCode::Right);
+    press(&mut app, KeyCode::Char('n'));
+    press(&mut app, KeyCode::Tab);
+    press(&mut app, KeyCode::Char('t'));
+    assert_eq!(app.inputs.each_ref().map(|v| v.value()), ["y", "n", "t"]);
+    press(&mut app, KeyCode::BackTab);
+    press(&mut app, KeyCode::Left);
+    press(&mut app, KeyCode::Char('2'));
+    assert_eq!(app.inputs[0].value(), "y2");
+    press(&mut app, KeyCode::Esc);
+    for modal in [Modal::Clear, Modal::Conflict, Modal::Delete] {
+        app.open(modal);
+        press(&mut app, KeyCode::Char('n'));
+        assert!(app.modal.is_none());
+        app.open(modal);
+        press(&mut app, KeyCode::Right);
+        assert!(press(&mut app, KeyCode::Enter).is_none());
+        assert!(app.modal.is_none());
+    }
+    for confirm in [KeyCode::Char('y'), KeyCode::Enter] {
+        app.open(Modal::Clear);
+        assert!(matches!(press(&mut app, confirm), Some(Job::Clear)));
+    }
+    Ok(())
+}
+
+#[test]
+fn release_rows_scroll_and_toasts_leave_the_inspector_visible() -> Result<()> {
+    let tmp = tempfile::tempdir_in("target")?;
+    let mut app = App::new(Paths {
+        settings: Default::default(),
+        root: tmp.path().join("gdvm"),
+        templates: tmp.path().join("templates"),
+        cwd: tmp.path().to_owned(),
+    });
+    app.releases = (0..25).map(|v| format!("4.{v}-stable-mono")).collect();
+    app.update(Msg::Tab(Page::Available));
+    let mut runtime = test_runtime();
+    for width in [80, 108, 140] {
+        let lines = render_test(&app, &mut runtime, width);
+        let top = lines
+            .iter()
+            .position(|s| s.contains("▶ 4.0-stable"))
+            .unwrap();
+        assert!(
+            lines[top].contains("▶")
+                && lines[top].contains(".NET")
+                && lines[top].contains("Available")
+        );
+        assert!(lines[top + 1].contains("4.1-stable"));
+        assert!(lines.iter().any(|s| s.contains('┃')));
+    }
+    for code in [KeyCode::PageDown, KeyCode::End] {
+        render_test(&app, &mut runtime, 108);
+        if let EventResult::Emit(msg) =
+            runtime.handle_event(CtEvent::Key(event::KeyEvent::from(code)), &app)
+        {
+            app.update(msg);
+        }
+    }
+    assert_eq!(app.row, 24);
+    assert!(app.scroll > 0);
+    app.report("Test notification".into(), true);
+    let screen = render_test(&app, &mut runtime, 108);
+    assert!(screen.iter().any(|s| s.contains("▶ 4.24-stable")));
+    assert!(screen.iter().any(|s| s.contains("Build inspector")));
+    assert!(
+        screen[17..22]
+            .iter()
+            .any(|s| s.contains("Test notification") && s.contains("│"))
+    );
+    assert!(screen[23].contains("[q] Quit"));
+    Ok(())
+}
+
+#[test]
+fn table_mouse_and_keyboard_share_the_scrolled_selection() -> Result<()> {
+    use event::{KeyModifiers, MouseButton, MouseEvent, MouseEventKind};
+    let tmp = tempfile::tempdir_in("target")?;
+    let mut app = App::new(Paths {
+        settings: Default::default(),
+        root: tmp.path().join("gdvm"),
+        templates: tmp.path().join("templates"),
+        cwd: tmp.path().to_owned(),
+    });
+    app.releases = (0..40).map(|n| format!("4.{n}-stable")).collect();
+    app.update(Msg::Tab(Page::Available));
+    let mut runtime = test_runtime();
+    let lines = render_test(&app, &mut runtime, 108);
+    let top = lines
+        .iter()
+        .position(|s| s.contains("▶ 4.0-stable"))
+        .unwrap() as u16;
+    for kind in [
+        MouseEventKind::ScrollDown,
+        MouseEventKind::Down(MouseButton::Left),
+        MouseEventKind::Up(MouseButton::Left),
+    ] {
+        render_test(&app, &mut runtime, 108);
+        let mouse = MouseEvent {
+            kind,
+            column: 5,
+            row: top + 2,
+            modifiers: KeyModifiers::NONE,
+        };
+        if let EventResult::Emit(msg) = runtime.handle_event(CtEvent::Mouse(mouse), &app) {
+            app.update(msg);
+        }
+        if kind == MouseEventKind::ScrollDown {
+            assert_eq!(app.row, 3);
+        }
+    }
+    assert_eq!(app.row, 2);
     Ok(())
 }

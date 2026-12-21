@@ -14,7 +14,7 @@ use crossterm::{
     execute,
     terminal::{self, EnterAlternateScreen, LeaveAlternateScreen},
 };
-use ratatui::{Terminal, backend::CrosstermBackend, style::Color};
+use ratatui::{Terminal, backend::CrosstermBackend};
 use ratcn::{
     InputState, Toast, ToasterState,
     runtime::{Event, EventResult, FocusState, ModalState, Ratcn},
@@ -24,7 +24,7 @@ use std::{
     io::stdout,
     time::{Duration, Instant},
 };
-use tachyonfx::{EffectManager, Motion, fx};
+use tachyonfx::EffectManager;
 use tokio::{sync::mpsc, task::JoinHandle};
 
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
@@ -73,16 +73,22 @@ pub enum Modal {
     Clear,
     Delete,
     Filter,
+    Conflict,
 }
+impl Modal {
+    pub fn confirmation(self) -> bool {
+        matches!(self, Self::Delete | Self::Clear | Self::Conflict)
+    }
+}
+
 pub enum Msg {
     Focus(FocusState),
     Tab(Page),
     Action(char),
     Setting(usize, InputState),
     Previews(bool),
-    Row(usize),
+    Command(bool),
     Move(usize, usize),
-    Scroll(usize),
     Edit(usize, InputState),
     Close,
     Accept,
@@ -116,7 +122,8 @@ pub struct App {
     pub effects: EffectManager<()>,
 }
 impl App {
-    pub fn new(paths: Paths) -> Self {
+    pub fn new(mut paths: Paths) -> Self {
+        let command = paths.maintain_command();
         let mut app = Self {
             form: settings::Form::new(&paths),
             previews: paths.settings.include_prereleases,
@@ -147,6 +154,9 @@ impl App {
         };
         app.refresh();
         app.select_preferred();
+        if let Err(err) = command {
+            app.report(format!("Godot command · {err:#}"), true);
+        }
         app
     }
     fn select_preferred(&mut self) {
@@ -218,10 +228,6 @@ impl App {
     pub fn selected(&self) -> Option<&str> {
         self.ids().get(self.row).copied()
     }
-    fn fade(&mut self) {
-        self.effects
-            .add_effect(fx::fade_from(Color::DarkGray, Color::Black, 145));
-    }
     fn open(&mut self, modal: Modal) {
         self.toasts = Default::default();
         self.inputs = Default::default();
@@ -232,7 +238,6 @@ impl App {
         self.modals
             .open("dialog", &mut self.focus)
             .expect("single dialog");
-        self.fade()
     }
     fn close(&mut self) {
         self.modal = None;
@@ -294,13 +299,6 @@ impl App {
                     self.row = self.builds.iter().position(|b| b.id == id).unwrap_or(0);
                     self.scroll = self.row;
                 }
-                self.effects.add_effect(fx::sweep_in(
-                    Motion::LeftToRight,
-                    12,
-                    2,
-                    Color::DarkGray,
-                    260,
-                ));
             }
         }
     }
@@ -314,6 +312,7 @@ impl App {
         match msg {
             Msg::Focus(f) => self.focus = f,
             Msg::Tab(tab) => {
+                self.effects = EffectManager::default();
                 self.page = tab;
                 self.focus = if tab == Page::Settings {
                     FocusState::intent(["channel"])
@@ -325,7 +324,6 @@ impl App {
                 if tab == Page::Installed {
                     self.select_preferred();
                 }
-                self.fade();
                 if tab == Page::Available
                     && self.progress.is_none()
                     && (self.releases.is_empty()
@@ -341,14 +339,16 @@ impl App {
                 return self.key(KeyCode::Char(key));
             }
             Msg::Setting(i, value) => self.form.fields[i] = value,
+            Msg::Command(value) => self.form.command = value,
             Msg::Previews(value) => self.form.previews = value,
-            Msg::Row(i) => self.row = i,
             Msg::Move(i, offset) => {
                 self.row = i;
                 self.scroll = offset;
             }
-            Msg::Scroll(i) => self.scroll = i,
-            Msg::Edit(i, value) => self.inputs[i] = value,
+            Msg::Edit(i, value) => {
+                self.inputs[i] = value;
+                self.toasts = Default::default();
+            }
             Msg::Close => self.close(),
             Msg::Accept => {
                 let modal = self.modal?;
@@ -362,6 +362,7 @@ impl App {
                 self.close();
                 let field = |i: usize| self.inputs[i].value().trim().to_owned();
                 match modal {
+                    Modal::Conflict => self.save_settings(),
                     Modal::Clear => return Some(Job::Clear),
                     Modal::Delete => {
                         return Some(Job::Remove(self.selected()?.into()));
@@ -383,6 +384,27 @@ impl App {
         }
         None
     }
+    fn save_settings(&mut self) {
+        let changed = self.form.command != self.paths.settings.godot_command.is_some();
+        match self.form.save(&mut self.paths) {
+            Ok(()) => {
+                self.previews = self.form.previews;
+                self.form = settings::Form::new(&self.paths);
+                self.releases.clear();
+                self.checks.clear();
+                self.report(
+                    if changed {
+                        "Saved · open a new terminal".into()
+                    } else {
+                        "Settings saved".into()
+                    },
+                    false,
+                );
+                self.refresh();
+            }
+            Err(e) => self.report(format!("Save settings · {e:#}"), true),
+        }
+    }
     fn key(&mut self, key: KeyCode) -> Option<Job> {
         match key {
             KeyCode::Left | KeyCode::Right | KeyCode::Tab | KeyCode::BackTab => {
@@ -402,19 +424,16 @@ impl App {
             _ if self.page == Page::Settings => {
                 match key {
                     KeyCode::Char('s') if self.progress.is_none() => {
-                        match self.form.save(&mut self.paths) {
-                            Ok(()) => {
-                                self.previews = self.form.previews;
-                                self.form = settings::Form::new(&self.paths);
-                                self.releases.clear();
-                                self.checks.clear();
-                                self.report("Settings saved".into(), false);
-                                self.refresh();
-                                self.fade();
-                            }
-                            Err(e) => self.report(format!("Save settings · {e:#}"), true),
+                        if self.form.command
+                            && self.paths.settings.godot_command.is_none()
+                            && self.paths.other_command().is_some()
+                        {
+                            self.open(Modal::Conflict);
+                        } else {
+                            self.save_settings();
                         }
                     }
+                    KeyCode::Char('g') => self.form.command = !self.form.command,
                     KeyCode::Char('p') => self.form.previews = !self.form.previews,
                     _ => {}
                 }
@@ -424,7 +443,6 @@ impl App {
                 self.previews = !self.previews;
                 self.row = 0;
                 self.scroll = 0;
-                self.fade();
                 if self.previews
                     && self.progress.is_none()
                     && !self.releases.iter().any(|id| github::preview(id))
@@ -443,7 +461,6 @@ impl App {
             }
             KeyCode::Char('m') => {
                 self.flavor = self.flavor.next();
-                self.fade();
                 self.row = 0;
                 self.scroll = 0;
                 return None;
@@ -478,6 +495,21 @@ impl App {
             }
             _ => None,
         }
+    }
+}
+
+// Ratcn owns the modal's focus order. Route arrows through its Tab traversal.
+fn modal_navigation(key: &mut event::KeyEvent) {
+    match key.code {
+        KeyCode::Left => {
+            key.code = KeyCode::BackTab;
+            key.modifiers = event::KeyModifiers::SHIFT;
+        }
+        KeyCode::Right => {
+            key.code = KeyCode::Tab;
+            key.modifiers = event::KeyModifiers::NONE;
+        }
+        _ => {}
     }
 }
 
@@ -568,17 +600,20 @@ pub async fn start(paths: Paths) -> Result<()> {
         terminal.draw(|f| {
             ui::render(f, &app, &mut runtime, &mut spinner);
             let area = f.area();
-            if app.toasts.is_empty() {
+            if app.toasts.is_empty() || app.modal.is_some() || app.log_offset.is_some() {
+                if fading {
+                    app.effects = EffectManager::default();
+                }
                 fading = false;
+                return;
             }
             if !fading
                 && app
                     .toasts
                     .time_until_next_expiry(now)
-                    .is_some_and(|d| d <= Duration::from_millis(200))
+                    .is_some_and(|d| d <= Duration::from_millis(160))
             {
-                app.effects
-                    .add_effect(fx::dissolve(200).with_area(ui::toast_area(area)));
+                app.effects.add_effect(ui::toast_fade(area));
                 fading = true;
             }
             app.effects
@@ -587,7 +622,17 @@ pub async fn start(paths: Paths) -> Result<()> {
         if !event::poll(Duration::ZERO)? {
             continue;
         }
-        let event = event::read()?;
+        let mut event = event::read()?;
+        if let CtEvent::Key(key) = &mut event
+            && key.kind != KeyEventKind::Release
+        {
+            if app.modal.is_some() {
+                modal_navigation(key);
+            } else if key.code == KeyCode::Esc && !app.toasts.is_empty() {
+                app.toasts = Default::default();
+                continue;
+            }
+        }
         if let Some(offset) = app.log_offset {
             if let CtEvent::Key(k) = event
                 && k.kind != KeyEventKind::Release
@@ -614,17 +659,18 @@ pub async fn start(paths: Paths) -> Result<()> {
             && app.modal.is_none()
         {
             if app.page == Page::Settings && matches!(k.code, KeyCode::Up | KeyCode::Down) {
-                let fields = settings::FIELDS;
+                let mut fields = settings::FIELDS.to_vec();
+                fields.extend(["channel", "command"]);
                 let at = fields
                     .iter()
                     .position(|id| app.focus.contains_path([*id]))
                     .unwrap_or(4);
                 let i = if k.code == KeyCode::Down {
-                    (at + 1) % 5
+                    (at + 1) % fields.len()
                 } else {
-                    (at + 4) % 5
+                    (at + fields.len() - 1) % fields.len()
                 };
-                app.focus = FocusState::intent([fields.get(i).copied().unwrap_or("channel")]);
+                app.focus = FocusState::intent([fields[i]]);
                 continue;
             }
             let editing = app.page == Page::Settings
@@ -635,7 +681,17 @@ pub async fn start(paths: Paths) -> Result<()> {
                 app.focus = FocusState::intent(["channel"]);
                 continue;
             }
-            if app.page != Page::Settings && matches!(k.code, KeyCode::Down | KeyCode::Up) {
+            if app.page != Page::Settings
+                && matches!(
+                    k.code,
+                    KeyCode::Down
+                        | KeyCode::Up
+                        | KeyCode::PageUp
+                        | KeyCode::PageDown
+                        | KeyCode::Home
+                        | KeyCode::End
+                )
+            {
                 app.focus = FocusState::intent(["builds"]);
             }
             if !editing && k.code == KeyCode::Char('q') && task.is_none() {

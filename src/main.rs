@@ -14,6 +14,13 @@ use core::paths::Paths;
 struct Options {}
 
 fn main() -> Result<()> {
+    if std::env::args_os().next().is_some_and(|name| {
+        std::path::Path::new(&name).file_name().is_some_and(|file| {
+            file.eq_ignore_ascii_case(core::command::NAME) || file.eq_ignore_ascii_case("godot")
+        })
+    }) {
+        return core::command::run(Paths::new()?);
+    }
     Options::parse();
     app::start(Paths::new()?)
 }

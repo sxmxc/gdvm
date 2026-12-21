@@ -46,3 +46,7 @@ opt-level = 3
 
 [profile.dev.package.zip]
 opt-level = 3
+
+[target."cfg(windows)".dependencies]
+winreg = "0.55"
+windows-sys = { version = "0.59", features = ["Win32_UI_WindowsAndMessaging"] }
