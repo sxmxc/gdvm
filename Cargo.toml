@@ -51,4 +51,4 @@ rustix = { version = "1", features = ["fs"] }
 
 [target."cfg(windows)".dependencies]
 winreg = "0.55"
-windows-sys = { version = "0.59", features = ["Win32_UI_WindowsAndMessaging", "Win32_Storage_FileSystem"] }
+windows-sys = { version = "0.61", features = ["Win32_UI_WindowsAndMessaging", "Win32_Storage_FileSystem"] }
