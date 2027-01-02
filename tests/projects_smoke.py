@@ -56,6 +56,7 @@ def smoke(binary, home, captures):
         if pin:
             put(games / name / ".godot-version", pin)
     requests = []
+    resumed = threading.Event()
     gate = threading.Event()
     assets = {}
 
@@ -66,15 +67,24 @@ def smoke(binary, home, captures):
         def do_GET(self):
             name = self.path[1:]
             requests.append(name)
-            if "4.6-" in name and requests.count(name) == 1:
-                self.send_error(503)
-                return
             data = assets[name]
-            self.send_response(200)
-            self.send_header("Content-Length", str(len(data)))
+            cut = "4.6-" in name and requests.count(name) == 1
+            offset = 0
+            if self.headers.get("Range") == "bytes=65536-" and self.headers.get("If-Range") == '"fixture"':
+                resumed.set()
+                offset = 65536
+                self.send_response(206)
+                self.send_header("Content-Range", f"bytes {offset}-{len(data)-1}/{len(data)}")
+            else:
+                self.send_response(200)
+            self.send_header("ETag", '"fixture"')
+            self.send_header("Content-Length", str(len(data) - offset))
             self.end_headers()
+            if cut:
+                self.wfile.write(data[:65536])
+                return
             try:
-                for offset in range(0, len(data), 65536):
+                for offset in range(offset, len(data), 65536):
                     self.wfile.write(data[offset:offset + 65536])
                     if offset >= len(data) // 2:
                         gate.wait(15)
@@ -139,10 +149,10 @@ def smoke(binary, home, captures):
             (captures / (name + ".txt")).write_text(frame())
             (captures / (name + ".ansi")).write_text(tmux("capture-pane", "-p", "-e").stdout)
 
-    def start(cwd=None):
+    def start(cwd=None, *environment):
         tmux("new-session", "-d", "-x", "120", "-y", "28", "-c", str(cwd or games / "Harbor"),
              shlex.join(["env", "-i", f"HOME={home}", "LANG=C.UTF-8", "TERM=tmux-256color",
-                         f"PATH={home}/bin:/usr/bin:/bin", str(binary)]))
+                         f"PATH={home}/bin:/usr/bin:/bin", *environment, str(binary)]))
         wait("Launch")
         time.sleep(.25)
 
@@ -193,7 +203,15 @@ def smoke(binary, home, captures):
         keys("Escape", "Tab")
         wait("Missing editor")
         snap("projects")
-        keys("l")
+        assert "[O]" not in frame()
+        keys("o")
+        wait("Set working directory complete")
+        assert "Avalon" in frame().splitlines()[0] and "(MISSING)" in frame()
+        assert not (games / "Avalon/launched").exists()
+        keys("H")
+        wait("Restore startup directory complete")
+        assert "Harbor" in frame().splitlines()[0]
+        keys("Tab", "Tab", "l")
         snap("change-engine")
         keys("Escape", "r")
         keys("Enter")
@@ -259,6 +277,7 @@ def smoke(binary, home, captures):
         keys("r")
         wait("Downloading")
         snap("retry")
+        assert resumed.is_set()
         keys("x")
         wait("Cancelled")
         assert len(list((gdvm / "cache/downloads").iterdir())) == 2
@@ -314,9 +333,19 @@ def smoke(binary, home, captures):
         keys("y")
         wait("saved pin", lambda: (manual / ".godot-version").exists())
         quit()
-        start(home)
+        start(home, "DISPLAY=:0")
         keys("Tab", "Tab", "Home")
         wait("Amber Sky")
+        wait("[O] File manager")
+        keys("O")
+        wait("folder request", lambda: (home / "browser-url").read_text().strip() == str(manual))
+        assert "Amber Sky" not in frame().splitlines()[0]
+        keys("o")
+        wait("Set working directory complete")
+        assert "Amber Sky" in frame().splitlines()[0]
+        keys("H")
+        wait("Restore startup directory complete")
+        keys("Tab", "Tab", "Home")
         keys("g")
         wait("game launch", lambda: (manual / "ran").exists())
         assert (manual / "ran").read_text().strip() == str(manual)
@@ -326,6 +355,21 @@ def smoke(binary, home, captures):
         wait("manual launch", lambda: (manual / "launched").exists())
         assert (manual / ".godot-version").read_text().strip() == "4.4.1-stable"
         assert (manual / "launched").read_text().strip() == str(manual)
+        quit()
+
+        # Exercise Windows interop without requiring a Windows host.
+        convert = home / "bin/wslpath"
+        explorer = home / "bin/explorer.exe"
+        put(convert, '#!/bin/sh\ntest "$1" = -w || exit 1\necho "Z:$2"\n')
+        put(explorer, '#!/bin/sh\ntest "$#" = 1 || exit 2\necho "$1" > "$HOME/explorer-path"\n')
+        for program in (convert, explorer):
+            program.chmod(0o700)
+        start(home, f"WSL_INTEROP={home}/socket")
+        keys("Tab", "Tab", "/", "Caf", "Enter")
+        wait("[O] Explorer")
+        keys("O")
+        wait("Windows folder request", lambda: (home / "explorer-path").exists())
+        assert (home / "explorer-path").read_text().strip() == f"Z:{games}/Café Racer"
         quit()
 
         start(home)

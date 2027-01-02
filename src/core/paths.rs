@@ -66,6 +66,7 @@ impl ThemeChoice {
 #[derive(Default, Clone, Deserialize, Serialize)]
 #[serde(default)]
 pub struct Settings {
+    pub download_limit_kib: u32,
     pub discard_archives: bool,
     pub discovery: super::projects::Preferences,
     pub godot_command: Option<super::command::Installation>,

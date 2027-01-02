@@ -39,6 +39,13 @@ impl App {
             add('/', "Search", None);
             add('\x1b', "Reset filters and sorting", None);
             add('f', "Refresh current view", busy);
+            add(
+                'H',
+                "Restore startup directory",
+                busy.or(
+                    (self.paths.cwd == self.startup_dir).then_some("Already at startup directory")
+                ),
+            );
         }
         match self.page {
             Page::Installed | Page::Available => {
@@ -162,7 +169,10 @@ impl App {
                         .is_some_and(|b| b.custom)
                         .then_some("Requires an official build")),
                 );
-                add('o', "Open project folder", present);
+                add('o', "Set working directory", present);
+                if self.desktop.is_some() {
+                    add('O', "Open project folder in file manager", present);
+                }
                 add('P', "Show full paths", selected);
                 add(
                     'L',

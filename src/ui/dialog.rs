@@ -93,7 +93,9 @@ fn help(page: Page) -> String {
             "/  Esc       Search name or path / reset",
             "Enter        Open, locate or review missing editor",
             "g            Run game with the resolved engine",
-            "w / o        Open with another editor once / open folder",
+            "w            Open with another editor once",
+            "o / H        Set working directory / restore startup directory",
+            "Shift+O      Open folder (formerly o) when available",
             "l / u        Change project pin / remove local pin",
             "t / P        Templates / full paths",
             "r / d / f    Register / forget / refresh discovery",
@@ -127,6 +129,7 @@ fn help(page: Page) -> String {
             rows.extend([
                 "↑ ↓          Select row    PgUp PgDn    Move by page",
                 "Home / End   First / last build",
+                "H            Restore startup directory",
                 "/   m   Esc  Search / change edition / reset filters",
                 "F / *        Filter and sort / toggle favorite",
                 "S            Review storage and clean up components",

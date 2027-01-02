@@ -25,6 +25,7 @@ pub struct Item {
     pub error: String,
     pub progress: Option<Progress>,
     samples: VecDeque<(Instant, u64)>,
+    partial: Option<installer::Partial>,
     pub cancel: Cancel,
     parent: Option<u64>,
 }
@@ -38,6 +39,9 @@ impl Item {
     }
     pub fn pending(&self) -> bool {
         matches!(self.state, Queued | Active)
+    }
+    pub fn can_cancel(&self) -> bool {
+        self.pending() || self.state == Blocked || self.partial.is_some()
     }
     pub fn stage(&self) -> &'static str {
         match self.state {
@@ -133,7 +137,7 @@ struct InstalledComponent {
 struct Worker {
     key: u64,
     rx: mpsc::Receiver<Progress>,
-    task: JoinHandle<Result<InstalledComponent>>,
+    task: JoinHandle<(Result<InstalledComponent>, Option<installer::Partial>)>,
 }
 struct DefaultRequest {
     waiting_for: Option<u64>,
@@ -146,10 +150,14 @@ pub struct Downloads {
     pub selected: Option<u64>,
     next: u64,
     worker: Option<Worker>,
+    limit: std::sync::Arc<std::sync::atomic::AtomicU32>,
     default_request: Option<DefaultRequest>,
     launches: Vec<(u64, Project)>,
 }
 impl Downloads {
+    pub fn set_limit(&self, kib: u32) {
+        self.limit.store(kib, std::sync::atomic::Ordering::Relaxed);
+    }
     pub fn busy(&self) -> bool {
         self.items.iter().any(Item::pending)
     }
@@ -234,6 +242,7 @@ impl Downloads {
             error: String::new(),
             progress: None,
             samples: Default::default(),
+            partial: None,
             cancel: Cancel::default(),
         });
         self.next
@@ -262,6 +271,9 @@ impl Downloads {
     fn transition(&mut self, key: u64, state: State, error: String) -> Vec<Project> {
         let item = self.get(key);
         item.state = state;
+        if matches!(state, Installed | Cancelled) {
+            item.partial = None;
+        }
         item.error = error;
         item.samples.clear();
         item.progress = None;
@@ -279,6 +291,7 @@ impl Downloads {
                     child.error.clear()
                 }
                 Cancelled if matches!(child.state, Queued | Blocked) => {
+                    child.partial = None;
                     child.state = Cancelled;
                     affected.push(child.key)
                 }
@@ -336,42 +349,61 @@ impl Downloads {
         let cancel = item.cancel.clone();
         let target = item.target.clone();
         let (tx, rx) = mpsc::channel(64);
+        let mut partial = item.partial.take();
+        let limit = self.limit.clone();
+        limit.store(
+            paths.settings.download_limit_kib,
+            std::sync::atomic::Ordering::Relaxed,
+        );
         let task = tokio::spawn(async move {
-            if templates {
-                anyhow::ensure!(
-                    paths.load(&id)?.templates == target,
-                    "Template destination changed. Review the download again."
-                );
-            } else {
-                anyhow::ensure!(
-                    paths.versions().join(&id) == target,
-                    "Installation directory changed"
-                )
-            }
-            installer::install(paths.clone(), id.clone(), templates, tx, cancel).await?;
-            tokio::task::spawn_blocking(move || {
-                let entry = Entry::read(&paths, id);
-                if let Some(problem) = &entry.problem {
-                    anyhow::bail!("{}", problem.detail)
-                }
-                let warning = if paths.settings.discard_archives {
-                    crate::core::storage::discard_archive(
-                        &paths,
-                        entry.build.as_ref().unwrap(),
-                        templates,
-                    )
-                    .err()
-                    .map(|e| format!("Archive retained · {e:#}"))
+            let result = async {
+                if templates {
+                    anyhow::ensure!(
+                        paths.load(&id)?.templates == target,
+                        "Template destination changed. Review the download again."
+                    );
                 } else {
-                    None
-                };
-                Ok(InstalledComponent {
-                    entry,
-                    cache: paths.cache_size().ok(),
-                    warning,
+                    anyhow::ensure!(
+                        paths.versions().join(&id) == target,
+                        "Installation directory changed"
+                    )
+                }
+                installer::install_queued(
+                    paths.clone(),
+                    id.clone(),
+                    templates,
+                    tx,
+                    cancel,
+                    &mut partial,
+                    &limit,
+                )
+                .await?;
+                tokio::task::spawn_blocking(move || {
+                    let entry = Entry::read(&paths, id);
+                    if let Some(problem) = &entry.problem {
+                        anyhow::bail!("{}", problem.detail)
+                    }
+                    let warning = if paths.settings.discard_archives {
+                        crate::core::storage::discard_archive(
+                            &paths,
+                            entry.build.as_ref().unwrap(),
+                            templates,
+                        )
+                        .err()
+                        .map(|e| format!("Archive retained · {e:#}"))
+                    } else {
+                        None
+                    };
+                    Ok(InstalledComponent {
+                        entry,
+                        cache: paths.cache_size().ok(),
+                        warning,
+                    })
                 })
-            })
-            .await?
+                .await?
+            }
+            .await;
+            (result, partial)
         });
         self.worker = Some(Worker { key, rx, task });
         Some(format!("{} · {}", item.id, item.component()))
@@ -485,7 +517,7 @@ impl App {
         };
         let key = item.key;
         match c {
-            'x' if item.pending() || item.state == Blocked => {
+            'x' if item.can_cancel() => {
                 if self.downloads.dependent(key) || !self.downloads.consumers(key).is_empty() {
                     self.close();
                     self.open(Modal::CancelDownload)
@@ -510,7 +542,7 @@ impl App {
             .downloads
             .items
             .iter()
-            .any(|i| i.key == key && (i.pending() || i.state == Blocked))
+            .any(|i| i.key == key && i.can_cancel())
         {
             return;
         }
@@ -559,8 +591,9 @@ impl App {
             }
             let worker = self.downloads.worker.take().unwrap();
             let key = worker.key;
-            let result = worker.task.await.unwrap_or_else(|e| Err(e.into()));
+            let (result, partial) = worker.task.await.unwrap_or_else(|e| (Err(e.into()), None));
             let item = self.downloads.get(key);
+            item.partial = partial;
             let id = item.id.clone();
             let tpl = item.templates;
             let label = format!("{} · {}", id, item.component());

@@ -17,6 +17,7 @@ pub enum Channel {
     Stable,
     Rc,
     Beta,
+    Dev,
 }
 
 impl Channel {
@@ -25,12 +26,13 @@ impl Channel {
             .into_iter()
             .find(|c| c.label().eq_ignore_ascii_case(channel(id)))
     }
-    pub const ALL: [Self; 3] = [Self::Stable, Self::Rc, Self::Beta];
+    pub const ALL: [Self; 4] = [Self::Stable, Self::Rc, Self::Beta, Self::Dev];
     pub fn label(self) -> &'static str {
         match self {
             Self::Stable => "Stable",
             Self::Rc => "RC",
             Self::Beta => "Beta",
+            Self::Dev => "DEV",
         }
     }
     pub fn next(self) -> Self {

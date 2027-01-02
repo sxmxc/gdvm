@@ -6,19 +6,20 @@ use anyhow::{Context, Result};
 use ratcn::InputState;
 use std::path::PathBuf;
 
-pub const FIELDS: [&str; 4] = [
+pub const FIELDS: [&str; 5] = [
     "Versions install directory",
     "Download cache directory",
     "Godot export templates directory",
     "GitHub API token",
+    "Download limit (KiB/s)",
 ];
 
 pub struct Form {
     pub discard_archives: bool,
     pub discovery: crate::core::projects::Preferences,
-    original: [String; 4],
+    original: [String; 5],
     pub error: Option<(usize, String)>,
-    pub fields: [InputState; 4],
+    pub fields: [InputState; 5],
     pub command: bool,
     pub status: String,
     pub channel: Channel,
@@ -32,12 +33,11 @@ impl Form {
             paths.cache(),
             paths.template_root().to_owned(),
         ];
-        let original = std::array::from_fn(|i| {
-            if i == 3 {
-                paths.settings.github_token.clone().unwrap_or_default()
-            } else {
-                paths.display_path(&values[i])
-            }
+        let original = std::array::from_fn(|i| match i {
+            3 => paths.settings.github_token.clone().unwrap_or_default(),
+            4 if paths.settings.download_limit_kib == 0 => String::new(),
+            4 => paths.settings.download_limit_kib.to_string(),
+            _ => paths.display_path(&values[i]),
         });
         Self {
             discard_archives: paths.settings.discard_archives,
@@ -68,7 +68,17 @@ impl Form {
                 .any(|(field, old)| field.value() != old)
     }
 
-    pub fn save(&self, paths: &mut Paths) -> Result<()> {
+    pub fn save(&mut self, paths: &mut Paths) -> Result<()> {
+        let limit = self.fields[4].value().trim();
+        let download_limit_kib = if limit.is_empty() {
+            0
+        } else {
+            limit.parse::<u32>().map_err(|_| {
+                let message = "Enter a whole number or 0";
+                self.error = Some((4, message.into()));
+                anyhow::anyhow!("{message}")
+            })?
+        };
         let directory = |i: usize, default: PathBuf| -> Result<Option<PathBuf>> {
             let text = self.fields[i].value().trim();
             if text.is_empty() {
@@ -88,6 +98,7 @@ impl Form {
         let token = self.fields[3].value().trim();
         paths.save_settings(
             Settings {
+                download_limit_kib,
                 discard_archives: self.discard_archives,
                 discovery: self.discovery.clone(),
                 godot_command: None,

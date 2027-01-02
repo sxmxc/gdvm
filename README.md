@@ -19,7 +19,7 @@ The [latest release](https://github.com/sxmxc/gdvm/releases/latest) includes ins
 
 ### Windows
 
-Download the x64 Windows ZIP from the [latest release](https://github.com/sxmxc/gdvm/releases/latest), extract it, and open `gdvm.exe`. To work on a specific project, open a terminal in the project folder and run `gdvm.exe` using its full path.
+Download the x64 Windows ZIP from the [latest release](https://github.com/sxmxc/gdvm/releases/latest), extract it, and open `gdvm.exe`. To work on a specific project, select it in **Projects** and press **o**.
 
 ### Linux and macOS
 
@@ -54,7 +54,7 @@ If the current folder or one of its parents contains `project.godot`, gdvm opens
 ### Check for Godot updates
 
 1. On **Installed**, select a working official build and press **U** (Shift+u). The inspector shows a candidate from the local catalog when available. Press **f** in the updates dialog to refresh it. A stale or incomplete catalog can miss releases.
-2. Choose a build for the same platform, edition and channel. Stable builds show separate patch, minor and major choices. RC and Beta builds stay in their respective channels. Each choice shows the newest matching build you haven’t installed. Check compatibility before switching a project to a new series.
+2. Choose a build for the same platform, edition and channel. Stable builds show separate patch, minor and major choices. RC, Beta and DEV builds stay in their respective channels. Each choice shows the newest matching build you haven’t installed. Check compatibility before switching a project to a new series.
 3. Press **n** to read release notes and **Esc** to return. Press **Enter** to review known pinned projects and projects that follow the global default.
 4. Press **y** to review components and disk space. Export templates and **Make global default after install** are optional. Press **y** again to queue the installation.
 
@@ -70,6 +70,10 @@ Keep browsing, launch an installed editor or add more versions. To add templates
 
 gdvm installs one component at a time. A failed editor blocks its templates until you retry the editor. Other builds continue. If only templates fail, the editor remains usable. Cancellation keeps verified archives and waits for safe cleanup. You can confirm cancellation of unfinished work with **q** or **Ctrl+C**, or keep downloading. The queue lasts for this session. Launched editors keep running.
 
+**Retry an interrupted download.** Press **D**, select the failed item and press **r**. During the same session, gdvm can reuse downloaded bytes if the server confirms the same file with a strong ETag and returns the exact remaining byte range. Otherwise gdvm restarts from the beginning. It checks the full archive against the release’s SHA-512 checksum before adding it to the cache. Use **x** to discard a retained partial download. Quitting also removes partial files.
+
+**Limit bandwidth.** In **Settings**, enter a whole number in **Download limit (KiB/s)** and press **s**. For example, `2048` limits archive downloads to 2 MiB/s. Saving changes the active transfer and later downloads. Clear the field or enter `0` to restore unlimited speed, the default. Cache checks and extraction run at full speed.
+
 ### Manage projects
 
 Press **Tab** twice from Installed. Use **/** to search names or paths, **Esc** to reset, and **f** to refresh discovery, pins and editor health.
@@ -84,9 +88,16 @@ Press **Tab** twice from Installed. Use **/** to search names or paths, **Esc** 
 | **w** | Open once with a different installed editor. Pins and the global default stay unchanged. |
 | **l** / **u** | Choose and confirm a pin at the project root, or remove just that root’s pin. |
 | **t** | Install or compare export templates for the resolved official editor. |
-| **o** / **P** | Open the directory in the system file manager or inspect full paths. |
+| **o** | Set gdvm’s working directory to this project and switch to Installed. |
+| **Shift+O** | Open the folder in Explorer, Finder or the Linux file manager. This action moved from **o** in v0.9.0. |
+| **H** | Restore the directory where gdvm started. Also works on Installed and Available Releases. |
+| **P** | Inspect full paths. |
 | **R** | Register a missing custom editor, including one with an official-looking ID. |
 | **d** | Forget and exclude this path from discovery. Register again with **r** to restore it. Files and Godot’s list stay unchanged. |
+
+The header shows gdvm’s active directory. After **o** or **H**, gdvm reads the nearest `.godot-version` again and selects the matching installed editor when available. Projects without a pin use the global default. On Installed, **l** writes a pin in the active directory and **u** removes only that directory’s pin. Switching directories leaves pins, your shell, running scans, queued downloads and pending launches unchanged. It never starts an editor.
+
+**o** also works in a headless terminal. **Shift+O** leaves the active directory unchanged and appears when gdvm detects a desktop opener. WSL can use Explorer with Windows interop and `wslpath`.
 
 **Last GDVM launch** shows the most recent successful editor or game start for that registered project, in UTC. It stays **Unknown** until gdvm sees a clean exit or the process passes its three-second startup check. Quitting gdvm before either event leaves the time unchanged. Discovery, cancelled setup and failed starts leave history unchanged. History is local to the canonical project path in `~/.gdvm/projects.toml`. Forgetting a project removes its history.
 
@@ -116,7 +127,7 @@ In **Settings**, press **j**. Use **Tab** and **Space** for discovery preference
 | **PgUp** / **PgDn** | Move one page at a time. |
 | **Home** / **End** | Jump to the first or last matching build. |
 | **n** | Read cached release notes on Available Releases. Scroll with **↑** / **↓** or **PgUp** / **PgDn**. Press **b** to open the GitHub release page in a browser. Older caches may lack notes until you refresh with **f**. |
-| **p** | Switch between Stable, RC (release candidate), and Beta. The tab count covers both editions of the selected channel. |
+| **p** | Switch between Stable, RC (release candidate), Beta and DEV (development builds). The tab count covers both editions of the selected channel. |
 | **P** (Shift+p) | Show full editor, template, and pin paths. Scroll with **↑** and **↓**. |
 | **Ctrl+P** | Search commands for the current tab. Select with **↑** / **↓**, run with **Enter**, or return with **Esc**. The palette shows the shortcut and explains unavailable actions. Confirmation prompts still apply. |
 | **F** | Combine status filters and choose a sort order. |
@@ -140,7 +151,7 @@ gdvm fetches the release history in the background when you browse a channel. Se
 
 Select an installed editor and press **g** (**Default**) to make it the default selection. For example, you might use Godot 4.5 for most projects but need 4.4.1 for Harbor.
 
-1. Open gdvm from Harbor's project folder.
+1. In **Projects**, select Harbor and press **o**.
 2. On **Installed**, select `4.4.1-stable` and press **l** (**Pin here**, lowercase L). Check the exact `.godot-version` destination and press **y** to write the pin.
 3. Press **Enter** to open Harbor. The next time you run gdvm from this folder or a subfolder, it highlights 4.4.1.
 
@@ -197,7 +208,7 @@ In a dialog, **Tab** and **Shift+Tab** move between fields and buttons. **←** 
 
 ## Settings
 
-Open **Settings** with **Tab**. Press **p** to choose the channel gdvm opens on startup. The default is **Stable**.
+Open **Settings** with **Tab**. Press **p** to choose the channel gdvm opens on startup. The default is **Stable**. Choose **DEV** to try development builds. Only releases with a matching editor for your platform and edition appear. Some development builds have no matching export templates. The install dialog marks those templates unavailable and you can still install the editor.
 
 Click a field or use **↑** and **↓** to edit it. Press **Enter** or **Esc** to leave the field. Drafts survive view changes. Press **s** to save all changes to `~/.gdvm/config.toml` or **d** to discard them.
 

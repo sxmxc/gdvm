@@ -95,10 +95,14 @@ pub fn install(ctx: &mut Surface<'_>, area: Rect) {
     } else {
         "Standard"
     };
+    let dev = github::channel(&p.id) == "DEV";
+    let label = if dev { "Development build" } else { "Godot" };
     ctx.paint_widget(
-        format!("Godot {} · {edition}", p.id)
-            .bold()
-            .fg(ui.controls.primary),
+        format!("{label} {} · {edition}", p.id).bold().fg(if dev {
+            ui.controls.warning
+        } else {
+            ui.controls.primary
+        }),
         title,
     );
     let mut total = Some(0u64);
@@ -450,7 +454,7 @@ pub fn list(ctx: &mut Surface<'_>, kind: Modal, area: Rect) -> u16 {
             let [cancel, retry, clear] =
                 Layout::horizontal([Length(17), Length(16), Min(0)]).areas(commands);
             if let Some(i) = app.downloads.selected() {
-                if i.pending() || i.state == State::Blocked {
+                if i.can_cancel() {
                     command(ctx, 'x', "[x] Cancel", cancel)
                 }
                 if i.state == State::Failed && !i.detached {
