@@ -280,7 +280,7 @@ impl App {
         if let Some(i) = self.downloads.find(id, false)
             && !self.usable(id)
         {
-            return i.status();
+            return i.stage().into();
         }
         if self.entry(id).is_none() {
             return "Missing editor".into();
@@ -324,6 +324,15 @@ impl App {
         let id = p.engine(self.global.as_deref()).map(str::to_owned);
         match key {
             KeyCode::Char('P') => self.open(Modal::Paths),
+            KeyCode::Enter
+                if !p.missing
+                    && (p.error.is_some()
+                        || id
+                            .as_deref()
+                            .is_some_and(|s| self.entry(s).is_some() && !self.usable(s))) =>
+            {
+                self.open(Modal::Paths)
+            }
             KeyCode::Char('d') => self.open(Modal::Forget),
             KeyCode::Enter | KeyCode::Char('L') if p.missing => {
                 self.projects.locating = true;

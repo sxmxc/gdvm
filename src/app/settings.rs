@@ -1,6 +1,6 @@
 use crate::core::{
     github::Channel,
-    paths::{Paths, Settings, ThemeChoice},
+    paths::{LayoutChoice, Paths, Settings, ThemeChoice},
 };
 use anyhow::{Context, Result};
 use ratcn::InputState;
@@ -14,7 +14,28 @@ pub const FIELDS: [&str; 5] = [
     "Download limit (KiB/s)",
 ];
 
+pub const CATEGORIES: [&str; 6] = [
+    "Appearance",
+    "Projects",
+    "Directories",
+    "Downloads",
+    "GitHub",
+    "Integration",
+];
+pub const CONTROLS: [&[&str]; 6] = [
+    &["layout", "theme"],
+    &["j"],
+    &[FIELDS[0], FIELDS[1], FIELDS[2]],
+    &["channel", FIELDS[4], "cleanup", "c"],
+    &[FIELDS[3]],
+    &["command"],
+];
+
 pub struct Form {
+    pub category: usize,
+    pub picker: Option<&'static str>,
+    pub cursor: usize,
+    pub layout: LayoutChoice,
     pub discard_archives: bool,
     pub discovery: crate::core::projects::Preferences,
     original: [String; 5],
@@ -48,6 +69,10 @@ impl Form {
             command: paths.settings.godot_command.is_some(),
             status: paths.command_status(),
             channel: paths.settings.channel,
+            category: 0,
+            picker: None,
+            cursor: 0,
+            layout: paths.settings.layout,
             theme: paths.settings.theme,
         }
     }
@@ -60,6 +85,7 @@ impl Form {
             || self.command != paths.settings.godot_command.is_some()
             || self.discovery != paths.settings.discovery
             || self.channel != paths.settings.channel
+            || self.layout != paths.settings.layout
             || self.theme != paths.settings.theme
             || self
                 .fields
@@ -106,6 +132,7 @@ impl Form {
                 cache_dir: directory(1, paths.root.join("cache"))?,
                 templates_dir: directory(2, paths.templates.clone())?,
                 channel: self.channel,
+                layout: self.layout,
                 theme: self.theme,
                 github_token: (!token.is_empty()).then(|| token.to_owned()),
             },

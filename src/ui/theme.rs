@@ -2,7 +2,7 @@ use ratatui::{
     style::{Color, Stylize},
     widgets::{Block, BorderType},
 };
-use ratcn::{ButtonStyle, ButtonVariant, CycleStyle, TabsStyle};
+use ratcn::{ButtonStyle, ButtonVariant, TabsStyle};
 
 use crate::core::paths::ThemeChoice;
 use Color::{Reset, Rgb};
@@ -12,15 +12,14 @@ pub(super) struct Theme {
     pub rounded: bool,
     pub controls: ratcn::Theme,
     pub success: Color,
-    pub mono: Color,
     pub selection: Color,
     pub hover: Color,
 }
 
 impl Theme {
     pub fn new(choice: ThemeChoice) -> Self {
-        let mut c = ratcn::Theme::terminal();
-        let (success, mono, selection, hover) = match choice {
+        let mut c = ratcn::Theme::default_dark();
+        let (success, selection, hover) = match choice {
             ThemeChoice::Terminal => {
                 c.background = Reset;
                 c.foreground = Reset;
@@ -31,24 +30,19 @@ impl Theme {
                 c.border = Color::DarkGray;
                 c.warning = Color::Yellow;
                 c.destructive = Color::Red;
-                (Color::Green, Color::Magenta, Color::Cyan, Color::DarkGray)
+                (Color::Green, Color::DarkGray, Color::DarkGray)
             }
             ThemeChoice::Nord => {
                 c = ratcn::Theme::nord();
-                (
-                    Rgb(163, 190, 140),
-                    Rgb(180, 142, 173),
-                    Rgb(62, 78, 96),
-                    Rgb(58, 68, 85),
-                )
+                (Rgb(163, 190, 140), Rgb(62, 78, 96), Rgb(58, 68, 85))
             }
             ThemeChoice::TokyoNight => {
                 c = ratcn::Theme::tokyo_night();
-                (Rgb(158, 206, 106), c.accent, c.secondary, c.field)
+                (Rgb(158, 206, 106), c.secondary, c.field)
             }
             ThemeChoice::Gruvbox => {
                 c = ratcn::Theme::gruvbox();
-                (Rgb(184, 187, 38), Rgb(211, 134, 155), c.secondary, c.field)
+                (Rgb(184, 187, 38), c.secondary, c.field)
             }
             ThemeChoice::Dracula => {
                 c.background = Rgb(40, 42, 54);
@@ -61,24 +55,14 @@ impl Theme {
                 c.warning = Rgb(255, 184, 108);
                 c.destructive = Rgb(255, 85, 85);
                 c.destructive_foreground = c.background;
-                (
-                    Rgb(80, 250, 123),
-                    Rgb(255, 121, 198),
-                    Rgb(68, 71, 90),
-                    c.surface,
-                )
+                (Rgb(80, 250, 123), Rgb(68, 71, 90), c.surface)
             }
             ThemeChoice::SolarizedDark => {
                 c = ratcn::Theme::solarized();
                 c.primary = Rgb(85, 174, 230);
                 c.primary_foreground = c.background;
                 c.destructive = Rgb(255, 110, 99);
-                (
-                    Rgb(159, 181, 38),
-                    Rgb(202, 155, 234),
-                    Rgb(12, 65, 79),
-                    c.field,
-                )
+                (Rgb(159, 181, 38), Rgb(12, 65, 79), c.field)
             }
             ThemeChoice::SolarizedLight => {
                 c = ratcn::Theme::solarized();
@@ -87,14 +71,10 @@ impl Theme {
                 c.muted_foreground = Rgb(75, 99, 106);
                 c.surface = Rgb(238, 232, 213);
                 c.primary = Rgb(16, 99, 153);
+                c.primary_foreground = c.background;
                 c.warning = Rgb(138, 94, 0);
                 c.destructive = Rgb(177, 38, 35);
-                (
-                    Rgb(76, 108, 0),
-                    Rgb(133, 70, 140),
-                    Rgb(207, 228, 220),
-                    c.surface,
-                )
+                (Rgb(76, 108, 0), Rgb(207, 228, 220), c.surface)
             }
             ThemeChoice::Light => {
                 c.background = Rgb(250, 251, 252);
@@ -106,12 +86,7 @@ impl Theme {
                 c.border = Rgb(154, 170, 183);
                 c.warning = Rgb(137, 86, 11);
                 c.destructive = Rgb(163, 45, 47);
-                (
-                    Rgb(12, 111, 75),
-                    Rgb(110, 68, 157),
-                    Rgb(204, 229, 245),
-                    Rgb(227, 237, 244),
-                )
+                (Rgb(12, 111, 75), Rgb(204, 229, 245), Rgb(227, 237, 244))
             }
         };
         c.field = c.background;
@@ -123,7 +98,6 @@ impl Theme {
         Self {
             controls: c,
             success,
-            mono,
             selection,
             hover,
             rounded: choice == ThemeChoice::Nord,
@@ -132,7 +106,7 @@ impl Theme {
 
     pub fn selected_text(self) -> Color {
         if self.controls.background == Reset {
-            self.controls.primary_foreground
+            Color::White
         } else {
             self.controls.primary
         }
@@ -181,23 +155,27 @@ impl Theme {
         style
     }
 
-    pub fn cycle(self) -> CycleStyle {
-        let mut style = CycleStyle::from_theme(&self.controls);
-        style.focused_foreground = self.controls.primary;
-        style.focused_background = self.controls.background;
-        style.hovered_foreground = self.selected_text();
-        style.hovered_background = self.selection;
-        style
+    pub fn highlight(self, stacked: bool) -> ratatui::style::Style {
+        let style = ratatui::style::Style::new().bold();
+        if stacked {
+            style
+                .bg(self.controls.primary)
+                .fg(self.controls.primary_foreground)
+        } else if self.controls.background == Reset {
+            style.bg(self.selection).fg(self.selected_text())
+        } else {
+            style.bg(self.selection)
+        }
     }
 
     pub fn tabs(&self) -> TabsStyle {
         let mut tabs = TabsStyle::from_theme(&self.controls);
         tabs.background = self.controls.background;
         tabs.foreground = self.controls.muted_foreground;
-        tabs.selected_background = self.selection;
-        tabs.selected_foreground = self.selected_text();
-        tabs.selected_focused_background = self.selection;
-        tabs.selected_focused_foreground = self.selected_text();
+        tabs.selected_background = self.controls.primary;
+        tabs.selected_foreground = self.controls.primary_foreground;
+        tabs.selected_focused_background = self.controls.primary;
+        tabs.selected_focused_foreground = self.controls.primary_foreground;
         tabs.hovered_background = self.hover;
         tabs.selected_hovered_background = self.selection;
         tabs.selected_hovered_foreground = self.selected_text();

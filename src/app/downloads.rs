@@ -80,22 +80,6 @@ impl Item {
             self.stage().into()
         }
     }
-    pub fn compact(&self) -> String {
-        if let Some((done, total)) = self.fraction() {
-            let phase = match self.progress {
-                Some(Progress::Bytes(..)) => "↓",
-                Some(Progress::Hash(..)) => "Hash",
-                _ => "Unzip",
-            };
-            format!("{phase} {}%", done.saturating_mul(100) / total)
-        } else {
-            match self.stage() {
-                "Downloading" => "↓ …".into(),
-                "Checking cache" => "Cache…".into(),
-                other => other.into(),
-            }
-        }
-    }
     fn update(&mut self, p: Progress) {
         if let Progress::Bytes(n, _) = p {
             let now = Instant::now();

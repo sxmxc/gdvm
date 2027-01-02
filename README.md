@@ -5,11 +5,11 @@
 
 **gdvm** is a terminal app for managing Godot editors and export templates. Install several versions side by side, pick a default, and pin projects that need a different version. Open **Projects** to launch a registered project from anywhere.
 
-Run `gdvm`, select an installed editor with **↑** or **↓**, and press **Enter** to launch it. The **Build inspector** shows the selected editor, its file locations, and the actions you can take.
+Run `gdvm`, select an installed editor with **↑** or **↓**, and press **Enter** to launch it. The selection shows which project will open. Press **P** for full paths and verification details.
 
 ![Installed tab showing Godot 4.4.1 active for the Harbor project and 4.5 set as the global default](docs/screenshots/installed.png)
 
-The arrow **▶** marks your selection. The star **★** marks the project pin. In the example above, Harbor uses Godot 4.4.1 while the global default is 4.5.
+The **▸** pointer and highlighted row mark your selection. **cwd** identifies the working directory. **Global** shows the default editor. In the example above, Harbor uses Godot 4.4.1 while the global default is 4.5.
 
 ## Install gdvm
 
@@ -53,7 +53,7 @@ If the current folder or one of its parents contains `project.godot`, gdvm opens
 
 ### Check for Godot updates
 
-1. On **Installed**, select a working official build and press **U** (Shift+u). The inspector shows a candidate from the local catalog when available. Press **f** in the updates dialog to refresh it. A stale or incomplete catalog can miss releases.
+1. On **Installed**, select a working official build and press **U** (Shift+u). The updates dialog lists candidates from the local catalog when available. Press **f** in the updates dialog to refresh it. A stale or incomplete catalog can miss releases.
 2. Choose a build for the same platform, edition and channel. Stable builds show separate patch, minor and major choices. RC, Beta and DEV builds stay in their respective channels. Each choice shows the newest matching build you haven’t installed. Check compatibility before switching a project to a new series.
 3. Press **n** to read release notes and **Esc** to return. Press **Enter** to review known pinned projects and projects that follow the global default.
 4. Press **y** to review components and disk space. Export templates and **Make global default after install** are optional. Press **y** again to queue the installation.
@@ -72,7 +72,7 @@ gdvm installs one component at a time. A failed editor blocks its templates unti
 
 **Retry an interrupted download.** Press **D**, select the failed item and press **r**. During the same session, gdvm can reuse downloaded bytes if the server confirms the same file with a strong ETag and returns the exact remaining byte range. Otherwise gdvm restarts from the beginning. It checks the full archive against the release’s SHA-512 checksum before adding it to the cache. Use **x** to discard a retained partial download. Quitting also removes partial files.
 
-**Limit bandwidth.** In **Settings**, enter a whole number in **Download limit (KiB/s)** and press **s**. For example, `2048` limits archive downloads to 2 MiB/s. Saving changes the active transfer and later downloads. Clear the field or enter `0` to restore unlimited speed, the default. Cache checks and extraction run at full speed.
+**Limit bandwidth.** In **Settings → Downloads**, enter a whole number in **Download limit (KiB/s)** and press **s**. For example, `2048` limits archive downloads to 2 MiB/s. Saving changes the active transfer and later downloads. Clear the field or enter `0` to restore unlimited speed, the default. Cache checks and extraction run at full speed.
 
 ### Manage projects
 
@@ -99,11 +99,11 @@ The header shows gdvm’s active directory. After **o** or **H**, gdvm reads the
 
 **o** also works in a headless terminal. **Shift+O** leaves the active directory unchanged and appears when gdvm detects a desktop opener. WSL can use Explorer with Windows interop and `wslpath`.
 
-**Last GDVM launch** shows the most recent successful editor or game start for that registered project, in UTC. It stays **Unknown** until gdvm sees a clean exit or the process passes its three-second startup check. Quitting gdvm before either event leaves the time unchanged. Discovery, cancelled setup and failed starts leave history unchanged. History is local to the canonical project path in `~/.gdvm/projects.toml`. Forgetting a project removes its history.
+Press **P** for full paths and launch history. **Last launch through GDVM** shows the most recent successful editor or game start for that registered project, in UTC. It stays **Unknown** until gdvm sees a clean exit or the process passes its three-second startup check. Quitting gdvm before either event leaves the time unchanged. Discovery, cancelled setup and failed starts leave history unchanged. History is local to the canonical project path in `~/.gdvm/projects.toml`. Forgetting a project removes its history.
 
 Resolution starts at the selected project’s root, follows the nearest parent pin, then uses the global default if there is no pin. Removing a root pin can reveal a parent pin. Compatibility hints can trigger a warning about a major/minor difference or a .NET requirement. They never choose an exact version or write a pin.
 
-For a missing official editor, **Enter** checks the exact build and edition. Review the components and **Open project after installation** before confirming. Projects can share the same download. Each requested launch waits for its selected components. A failure, cancellation or changed requirement cancels that launch. Use **Enter** again after recovery. Missing templates alone never prevent editing.
+For a missing official editor, **Enter** checks the exact build and edition. Review the components and automatic launch checkbox before confirming. Press **P** to inspect destinations and available disk space. Projects can share the same download. Each requested launch waits for its selected components. A failure, cancellation or changed requirement cancels that launch. Use **Enter** again after recovery. Missing templates alone never prevent editing.
 
 ![Project setup with export templates and automatic launch selected](docs/screenshots/setup.png)
 
@@ -118,7 +118,11 @@ In **Settings**, press **j**. Use **Tab** and **Space** for discovery preference
 - Starting inside a project or subfolder makes the nearest project available for the session. By default, launching or pinning it remembers it. Disable this in Project discovery if you prefer manual registration.
 - Preferences live in `~/.gdvm/config.toml`. Registrations, discovery sources and exclusions live in `~/.gdvm/projects.toml`. Removing a scan root drops entries known only through it. Disconnected projects remain listed. If the registry is malformed, repair it and restart before saving registrations.
 
-### Navigate the release table
+### Navigate projects and builds
+
+Press **Space** on a project or build to see actions for that row. Use **Ctrl+P** to search across the current view, including global commands. The selected item’s commands appear first. Use **↑** and **↓** to choose, **Enter** or a click to run, and **Esc** to return to the same row. Forget, delete, unregister and default changes still require confirmation.
+
+![Command search with Café Racer selected](docs/screenshots/palette.png)
 
 | Keys | Action |
 | --- | --- |
@@ -127,7 +131,7 @@ In **Settings**, press **j**. Use **Tab** and **Space** for discovery preference
 | **PgUp** / **PgDn** | Move one page at a time. |
 | **Home** / **End** | Jump to the first or last matching build. |
 | **n** | Read cached release notes on Available Releases. Scroll with **↑** / **↓** or **PgUp** / **PgDn**. Press **b** to open the GitHub release page in a browser. Older caches may lack notes until you refresh with **f**. |
-| **p** | Switch between Stable, RC (release candidate), Beta and DEV (development builds). The tab count covers both editions of the selected channel. |
+| **p** | Switch between Stable, RC (release candidate), Beta and DEV (development builds). The table count reflects the visible builds. |
 | **P** (Shift+p) | Show full editor, template, and pin paths. Scroll with **↑** and **↓**. |
 | **Ctrl+P** | Search commands for the current tab. Select with **↑** / **↓**, run with **Enter**, or return with **Esc**. The palette shows the shortcut and explains unavailable actions. Confirmation prompts still apply. |
 | **F** | Combine status filters and choose a sort order. |
@@ -149,13 +153,13 @@ gdvm fetches the release history in the background when you browse a channel. Se
 
 ## Pin a project to a Godot version
 
-Select an installed editor and press **g** (**Default**) to make it the default selection. For example, you might use Godot 4.5 for most projects but need 4.4.1 for Harbor.
+Select an installed editor and press **g** to compare the current and proposed global defaults. Press **y** to confirm or **Esc** to cancel. On **Projects**, **g** runs the selected game. For example, you might use Godot 4.5 for most projects but need 4.4.1 for Harbor.
 
 1. In **Projects**, select Harbor and press **o**.
 2. On **Installed**, select `4.4.1-stable` and press **l** (**Pin here**, lowercase L). Check the exact `.godot-version` destination and press **y** to write the pin.
 3. Press **Enter** to open Harbor. The next time you run gdvm from this folder or a subfolder, it highlights 4.4.1.
 
-The nearest `.godot-version` takes precedence over your global default. You can still launch another editor without changing the pin. Press **u** and confirm to remove this folder's pin and use the parent folder's pin or the global default again. For an inherited pin, open gdvm in the source directory shown in the header to remove it.
+The nearest `.godot-version` takes precedence over your global default. You can still launch another editor without changing the pin. Press **u** and confirm to remove this folder's pin and use the parent folder's pin or the global default again. For an inherited pin, open gdvm in the source directory shown under **P** to remove it.
 
 If the header marks a project pin **MISSING**, launching the labeled fallback leaves the pin and global default unchanged.
 
@@ -194,7 +198,7 @@ Select a row marked **Bad manifest**, **Missing editor** or **Unavailable**. Pre
 
 ### Check or recover export templates
 
-The inspector shows template status for installed editors in both views. On narrow screens, **T** in the status column refers to templates. **Installed** means the directory passed lightweight checks. Use **v** for a full SHA-512 check. **Unmanaged** means gdvm has no verification record for existing files.
+Selection details show template status for installed editors in both views. **Installed** means the directory passed lightweight checks. Use **v** for a full SHA-512 check. **Unmanaged** means gdvm has no verification record for existing files.
 
 Press **t** on an official editor and review the confirmation. gdvm installs templates if the destination is missing. If the directory exists, gdvm compares its contents with the verified official archive and records a match without replacing your files. If files differ, use **P** to check the location, move the directory aside yourself, then press **f** and **t** in Installed to reinstall. Keep your backup until you have checked the result. Custom builds keep their local template paths and verification baselines.
 
@@ -208,11 +212,25 @@ In a dialog, **Tab** and **Shift+Tab** move between fields and buttons. **←** 
 
 ## Settings
 
-Open **Settings** with **Tab**. Press **p** to choose the channel gdvm opens on startup. The default is **Stable**. Choose **DEV** to try development builds. Only releases with a matching editor for your platform and edition appear. Some development builds have no matching export templates. The install dialog marks those templates unavailable and you can still install the editor.
+Open **Settings** with **Tab**. Click a category or use **1** Appearance, **2** Projects, **3** Directories, **4** Downloads, **5** GitHub or **6** Integration. While editing text, press **Enter** or **Esc** before using shortcuts.
 
-Click a field or use **↑** and **↓** to edit it. Press **Enter** or **Esc** to leave the field. Drafts survive view changes. Press **s** to save all changes to `~/.gdvm/config.toml` or **d** to discard them.
+### Appearance
 
-![Settings with Enable godot command turned off and the default Linux directories](docs/screenshots/settings.png)
+Use **↑** and **↓** to move between Layout and Theme. Click a selector or press **Enter** or **Space** to open it. Select with the arrows and **Enter**, or click an option. The sample table changes immediately. Switch tabs to try the draft on your own projects.
+
+- **Split** keeps a bordered table beside the selection. At 80 columns the source moves into the inspector.
+- **Stacked** uses the full width for rows and puts a short selection summary underneath.
+
+| Split · Nord | Stacked · Nord |
+| --- | --- |
+| [![Split projects](docs/screenshots/split.png)](docs/screenshots/split.png) | [![Stacked projects](docs/screenshots/stacked.png)](docs/screenshots/stacked.png) |
+| [![Split preview](docs/screenshots/settings.png)](docs/screenshots/settings.png) | [![Stacked preview](docs/screenshots/stacked-settings.png)](docs/screenshots/stacked-settings.png) |
+
+Layout and theme are independent. **s** saves all categories to `~/.gdvm/config.toml`. **d** discards the draft and restores the saved appearance. New installations use `layout = "split"` and `theme = "terminal"`. Existing files without `layout` use Split and keep the saved theme. Selecting Stacked saves `layout = "stacked"`. Resizing keeps the selected layout.
+
+### Downloads
+
+In **Settings → Downloads**, press **p** to choose the channel gdvm opens on startup. The default is **Stable**. Choose **DEV** to try development builds. Only releases with a matching editor for your platform and edition appear. Some development builds have no matching export templates. The install dialog marks those templates unavailable and you can still install the editor.
 
 ### Themes
 
@@ -240,8 +258,8 @@ Select a preview to see it at full size.
 
 If you use Godot in scripts or from another editor, turn on **Enable godot shim command** in **Settings**. It's off by default. You can always launch an editor directly from gdvm.
 
-1. On **Installed**, select your preferred editor and press **g** to set a global default.
-2. In **Settings**, press **g** to toggle **Enable godot shim command**, then **s** to save. If another `godot` command is on your PATH, gdvm asks before continuing.
+1. On **Installed**, select your preferred editor and press **g**, then confirm the global default with **y**.
+2. In **Settings → Integration**, press **g** to toggle **Enable godot shim command**, then **s** to save. If another `godot` command is on your PATH, gdvm asks before continuing.
 3. Open a new terminal in your project folder and run `godot --version`. To open the project, run `godot --editor`.
 
 The command uses the nearest `.godot-version` or, if there's no pin, your global default. A missing pinned build produces an error. Arguments and exit codes pass through to Godot.

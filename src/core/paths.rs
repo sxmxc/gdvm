@@ -21,6 +21,13 @@ struct Config {
 }
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "lowercase")]
+pub enum LayoutChoice {
+    #[default]
+    Split,
+    Stacked,
+}
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "lowercase")]
 pub enum ThemeChoice {
     #[default]
     Terminal,
@@ -74,6 +81,7 @@ pub struct Settings {
     pub cache_dir: Option<PathBuf>,
     pub templates_dir: Option<PathBuf>,
     pub channel: super::github::Channel,
+    pub layout: LayoutChoice,
     pub theme: ThemeChoice,
     pub github_token: Option<String>,
 }

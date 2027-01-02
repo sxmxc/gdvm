@@ -1,4 +1,5 @@
 """Linux x86-64 tmux workflow with temporary Godot data and a loopback release."""
+import argparse
 import hashlib
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 import io
@@ -6,7 +7,6 @@ import json
 from pathlib import Path
 import shlex
 import subprocess
-import sys
 import tempfile
 import threading
 import time
@@ -27,7 +27,7 @@ def archive(files):
     return data.getvalue()
 
 
-def smoke(binary, home, captures):
+def smoke(binary, home, captures, stacked=False):
     gdvm = home / ".gdvm"
     games = home / "Games"
     browser = home / "bin/xdg-open"
@@ -44,7 +44,8 @@ def smoke(binary, home, captures):
             "templates": str(home / "exports" / build),
             "engine": {"installed": "", "sha512": "",
                        "archive": f"Godot_v{build}_linux.x86_64.zip"}}))
-    put(gdvm / "config.toml", 'default = "4.5-stable"\n[discovery]\nroots = ["'
+    layout = 'layout = "stacked"\n' if stacked else ''
+    put(gdvm / "config.toml", layout + 'default = "4.5-stable"\n[discovery]\nroots = ["'
         + str(games) + '"]\n')
     for name, pin in [("Harbor", "4.4.1"), ("Avalon", "4.5.1"), ("Borealis", "4.5.1"),
                       ("Café Racer", "4.5-mono"), ("Cirrus", "4.5.1"), ("Delta", "4.5.1"), ("Mirage", ""), ("Tidal Gardens", "4.4.1")]:
@@ -147,13 +148,14 @@ def smoke(binary, home, captures):
         if captures:
             captures.mkdir(exist_ok=True, parents=True)
             (captures / (name + ".txt")).write_text(frame())
-            (captures / (name + ".ansi")).write_text(tmux("capture-pane", "-p", "-e").stdout)
+            (captures / (name + ".ansi")).write_text(tmux("capture-pane", "-p", "-e", "-N").stdout)
 
     def start(cwd=None, *environment):
         tmux("new-session", "-d", "-x", "120", "-y", "28", "-c", str(cwd or games / "Harbor"),
              shlex.join(["env", "-i", f"HOME={home}", "LANG=C.UTF-8", "TERM=tmux-256color",
                          f"PATH={home}/bin:/usr/bin:/bin", *environment, str(binary)]))
-        wait("Launch")
+        wait("Enter  Launch" if cwd else "Enter  Open Harbor")
+        assert ("┃" if stacked else "Selection") in frame()
         time.sleep(.25)
 
     def quit():
@@ -164,7 +166,7 @@ def smoke(binary, home, captures):
         start()
         snap("installed")
         keys("C-p")
-        wait("Command palette")
+        wait("Find a command")
         keys("storage")
         wait("Storage and selective cleanup")
         snap("palette")
@@ -185,7 +187,7 @@ def smoke(binary, home, captures):
         wait("Tidal Gardens")
         snap("remove")
         keys("Escape", "Tab")
-        wait("4.6-stable")
+        wait("Godot 4.6")
         snap("available")
         keys("n")
         wait("Fixture change log")
@@ -203,7 +205,9 @@ def smoke(binary, home, captures):
         keys("Escape", "Tab")
         wait("Missing editor")
         snap("projects")
-        assert "[O]" not in frame()
+        keys("Space")
+        assert "File manager" not in frame()
+        keys("Escape")
         keys("o")
         wait("Set working directory complete")
         assert "Avalon" in frame().splitlines()[0] and "(MISSING)" in frame()
@@ -222,7 +226,7 @@ def smoke(binary, home, captures):
         keys("j")
         snap("discovery")
         keys("Escape", "BTab", "Enter")
-        wait("Open project after installation")
+        wait("Open Avalon when installation finishes")
         keys("Tab", "Tab", "Space")
         wait("10.0 MiB")
         snap("setup")
@@ -336,7 +340,9 @@ def smoke(binary, home, captures):
         start(home, "DISPLAY=:0")
         keys("Tab", "Tab", "Home")
         wait("Amber Sky")
-        wait("[O] File manager")
+        keys("Space")
+        wait("File manager")
+        keys("Escape")
         keys("O")
         wait("folder request", lambda: (home / "browser-url").read_text().strip() == str(manual))
         assert "Amber Sky" not in frame().splitlines()[0]
@@ -349,9 +355,10 @@ def smoke(binary, home, captures):
         keys("g")
         wait("game launch", lambda: (manual / "ran").exists())
         assert (manual / "ran").read_text().strip() == str(manual)
+        keys("P")
         wait("UTC")
         snap("last-launch")
-        keys("w", "End", "Enter")
+        keys("Escape", "w", "End", "Enter")
         wait("manual launch", lambda: (manual / "launched").exists())
         assert (manual / ".godot-version").read_text().strip() == "4.4.1-stable"
         assert (manual / "launched").read_text().strip() == str(manual)
@@ -366,7 +373,9 @@ def smoke(binary, home, captures):
             program.chmod(0o700)
         start(home, f"WSL_INTEROP={home}/socket")
         keys("Tab", "Tab", "/", "Caf", "Enter")
-        wait("[O] Explorer")
+        keys("Space")
+        wait("Explorer")
+        keys("Escape")
         keys("O")
         wait("Windows folder request", lambda: (home / "explorer-path").exists())
         assert (home / "explorer-path").read_text().strip() == f"Z:{games}/Café Racer"
@@ -410,6 +419,11 @@ def smoke(binary, home, captures):
 
 
 if __name__ == "__main__":
+    parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument("binary", type=Path)
+    parser.add_argument("captures", type=Path, nargs="?")
+    parser.add_argument("--stacked", action="store_true")
+    args = parser.parse_args()
     with tempfile.TemporaryDirectory() as tmp:
-        smoke(Path(sys.argv[1]).resolve(), Path(tmp), Path(sys.argv[2]) if len(sys.argv) > 2 else None)
+        smoke(args.binary.resolve(), Path(tmp), args.captures, args.stacked)
     print("Projects, game launches, downloads, release notes and side-by-side updates passed")

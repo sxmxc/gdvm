@@ -1477,9 +1477,9 @@ dependencies = [
 
 [[package]]
 name = "ratcn"
-version = "0.2.0"
+version = "0.3.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "74c4619f89866cc62cc41ed62be7c3204da4e9c59e3d6abc3376dec66fcf5032"
+checksum = "caf958e805538f95cfa9ea76a84f9d3025478eccfd9bbc835a20dd6549d1440f"
 dependencies = [
  "ratatui",
  "ratatui-textarea",

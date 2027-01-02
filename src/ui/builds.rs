@@ -1,8 +1,7 @@
 use super::{App, Msg, Surface, Theme, middle};
 use ratatui::{
     layout::{Constraint::*, Layout},
-    style::{Color, Style, Stylize},
-    text::Line,
+    style::Stylize,
     widgets::{
         Cell, Row, Scrollbar, ScrollbarOrientation, ScrollbarState, StatefulWidget, Table,
         TableState,
@@ -18,6 +17,7 @@ pub(super) struct Builds {
     offset: usize,
     height: usize,
     count: usize,
+    pitch: usize,
 }
 
 impl Builds {
@@ -29,89 +29,142 @@ impl Builds {
     }
 }
 
-fn row(app: &App, id: &str, width: u16, wide: bool, hovered: bool, selected: bool) -> Row<'static> {
+fn columns(app: &App, width: u16) -> Vec<(&'static str, u16)> {
+    use crate::app::{Page, library::Sort};
+    let headings = match app.page {
+        Page::Projects => ["Project", "Engine", "Source", "Status"],
+        Page::Installed => ["Editor", "Edition", "Used as", "Templates"],
+        _ => ["Release", "Edition", "Channel", "Status"],
+    };
+    let last = match app.filter().criteria.sort {
+        Sort::Launch => "Last launch",
+        Sort::Installed => "Installed on",
+        Sort::Size => "Disk usage",
+        _ => headings[3],
+    };
+    if width < 28 {
+        let status = width.saturating_sub(11).clamp(5, 10).min(width);
+        return vec![(headings[0], width - status), (last, status)];
+    }
+    if width < 38 {
+        return vec![(headings[0], width - 17), (headings[1], 9), (last, 8)];
+    }
+    if width < 55 {
+        return vec![
+            (headings[0], width.saturating_sub(24)),
+            (headings[1], 10),
+            (last, 14),
+        ];
+    }
+    let name = (u32::from(width) * 35 / 100) as u16;
+    let engine = (u32::from(width) * 22 / 100) as u16;
+    let status = if width < 80 {
+        17.min(width - name - engine - 11)
+    } else {
+        20
+    };
+    let source = width - name - engine - status;
+    vec![
+        (headings[0], name),
+        (headings[1], engine),
+        (headings[2], source),
+        (last, status),
+    ]
+}
+
+fn row(app: &App, id: &str, cols: &[(&str, u16)], hover: bool) -> Row<'static> {
+    use super::{Page, browser};
     let ui = Theme::new(app.theme());
-    let version = id.strip_suffix("-mono").unwrap_or(id);
-    let mono = version != id;
-    let active = app.local.as_deref() == Some(id);
-    let queued = app.downloads.find(id, false).or_else(|| {
-        if wide {
-            None
-        } else {
-            app.downloads.find(id, true)
+    let c = ui.controls;
+    let muted = c.muted_foreground;
+    let (values, color) = if app.page == Page::Projects {
+        let p = app.projects.get(id).unwrap();
+        let resolved = p.engine(app.global.as_deref());
+        let source = match p.source(app.global.as_deref()) {
+            "Project pin" => "Pinned",
+            "Inherited pin" => "Inherited",
+            "Global default" => "Global",
+            _ => "—",
+        };
+        let status = app.project_status(p);
+        let color = match status.as_str() {
+            "Ready" => ui.success,
+            "Invalid project" | "Missing project" | "Failed" => c.destructive,
+            _ => c.warning,
+        };
+        (
+            [
+                p.meta.name.clone(),
+                resolved
+                    .map(|id| browser::engine(id, false))
+                    .unwrap_or_else(|| "—".into()),
+                source.into(),
+                status,
+            ],
+            color,
+        )
+    } else {
+        let mut name = browser::version(id).to_owned();
+        if app.view.history.favorites.contains(id) {
+            name.insert_str(0, "♥ ")
         }
-    });
-    let label = if let Some(i) = queued {
-        let mut text = i.compact();
-        if i.templates {
-            text = format!("T {text}")
-        }
-        text.fg(ui.controls.primary)
-    } else if let Some(stage) = app.stage(id) {
-        stage.fg(ui.controls.primary)
-    } else if let Some(entry) = app.entry(id) {
-        if let Some(problem) = &entry.problem {
-            problem.label.fg(ui.controls.destructive)
-        } else if entry.build.as_ref().is_some_and(|b| b.custom) {
-            "Custom".fg(ui.success)
-        } else if wide {
-            "Installed".fg(ui.success)
+        let installed = app.page == Page::Installed;
+        let source = if installed {
+            browser::usage(app, id)
         } else {
-            let status = app.templates(id);
-            let label = match status {
-                crate::core::templates::TemplateStatus::WrongVersion => "Mismatch",
-                crate::core::templates::TemplateStatus::Unavailable => "No access",
-                _ => status.label(),
-            };
-            format!("T {label}").fg(
-                if status == crate::core::templates::TemplateStatus::Installed {
-                    ui.success
-                } else {
-                    ui.controls.warning
+            app.channel.label().into()
+        };
+        let (status, color) = if let Some(problem) = app.entry(id).and_then(|e| e.problem.as_ref())
+        {
+            (problem.label, c.destructive)
+        } else if let Some(item) = app
+            .downloads
+            .find(id, false)
+            .or_else(|| app.downloads.find(id, true))
+        {
+            (item.stage(), c.primary)
+        } else if let Some(stage) = app.stage(id) {
+            (stage, c.primary)
+        } else if installed {
+            let tpl = app.templates(id);
+            (
+                tpl.label(),
+                match tpl {
+                    crate::core::templates::TemplateStatus::Installed => ui.success,
+                    crate::core::templates::TemplateStatus::Missing => muted,
+                    _ => c.warning,
                 },
             )
-        }
-    } else {
-        "Available".fg(ui.controls.muted_foreground)
-    };
-    let mut status = vec![label];
-    if active {
-        status.insert(0, "★ ".fg(ui.controls.primary));
-    }
-    let display = if app.view.history.favorites.contains(id) {
-        format!("♥ {version}")
-    } else {
-        version.to_owned()
-    };
-    let mut name = Cell::from(middle(&display, width as usize));
-    if selected && ui.controls.background == Color::Reset {
-        name = name.bg(ui.selection).fg(ui.selected_text());
-    } else if active {
-        name = name.fg(ui.controls.primary);
-    }
-    if let Some(value) = app.sort_value(id) {
-        status = vec![value.fg(ui.controls.primary)];
-    }
-    let mut cells = vec![
-        name,
-        Cell::from(if mono { ".NET" } else { "Standard" }).fg(if mono {
-            ui.mono
+        } else if app.usable(id) {
+            ("Installed", ui.success)
         } else {
-            ui.controls.muted_foreground
-        }),
-        Cell::from(Line::from(status)),
-    ];
-    if wide {
-        cells.push(Cell::from(if let Some(i) = app.downloads.find(id, true) {
-            i.compact()
-        } else if app.entry(id).is_some_and(|e| e.problem.is_none()) {
-            app.templates(id).label().to_owned()
-        } else {
-            "—".to_owned()
-        }));
-    }
-    let row = Row::new(cells).height(1);
-    if hovered { row.underlined() } else { row }
+            ("Available", muted)
+        };
+        (
+            [
+                name,
+                browser::edition(id).into(),
+                source,
+                app.sort_value(id).unwrap_or_else(|| status.into()),
+            ],
+            color,
+        )
+    };
+    let cells = cols.iter().enumerate().map(|(i, (_, width))| {
+        let last = i + 1 == cols.len();
+        let index = if last { 3 } else { i };
+        let value = match values[index].as_str() {
+            "Missing editor" if last && *width < 14 => "Missing",
+            value => value,
+        };
+        Cell::from(middle(
+            value,
+            width.saturating_sub(u16::from(!last)) as usize,
+        ))
+        .fg([c.foreground, c.foreground, muted, color][index])
+    });
+    let row = Row::new(cells);
+    if hover { row.underlined() } else { row }
 }
 
 impl Component<App, Msg> for Builds {
@@ -120,14 +173,21 @@ impl Component<App, Msg> for Builds {
     }
 
     fn declare(&mut self, ctx: &mut Surface<'_>) {
-        self.height = ctx.area().height.saturating_sub(1) as usize;
+        self.pitch =
+            if ctx.area().height >= 24 || (ctx.state().stacked() && ctx.area().height >= 19) {
+                2
+            } else {
+                1
+            };
+        self.height = ctx.area().height.saturating_sub(1) as usize / self.pitch;
         self.count = ctx.state().ids().len();
         self.offset = ctx.state().scroll;
         self.offset = self.offset_for(ctx.state().row);
     }
 
     fn paint(&mut self, ctx: &mut PaintCtx<'_, App>) {
-        let [area, bar] = Layout::horizontal([Min(0), Length(1)]).areas(ctx.area());
+        let [area, bar] = Layout::horizontal([Min(0), Length(u16::from(self.count > self.height))])
+            .areas(ctx.area());
         let app = ctx.state();
         let ui = Theme::new(app.theme());
         let ids = app.ids();
@@ -135,76 +195,28 @@ impl Component<App, Msg> for Builds {
             .hover_position()
             .filter(|p| area.contains(*p))
             .and_then(|p| p.y.checked_sub(area.y + 1))
-            .map(|r| self.offset + r as usize);
-        let wide = area.width >= 58;
-        let status = 14;
-        let version_width = area
-            .width
-            .saturating_sub(status + 8 + 4 + if wide { 15 } else { 0 });
-        let mut widths = vec![Min(6), Length(8), Length(status)];
-        let mut titles = vec![
-            "Version",
-            "Edition",
-            match app.filter().criteria.sort {
-                crate::app::library::Sort::Launch => "Last launch",
-                crate::app::library::Sort::Installed => "Installed on",
-                crate::app::library::Sort::Size => "Disk usage",
-                _ => {
-                    if wide {
-                        "Status"
-                    } else {
-                        "Status / Tpl"
-                    }
-                }
-            },
-        ];
-        if wide {
-            widths.push(Length(14));
-            titles.push("Templates");
-        }
-        let projects = app.page == super::Page::Projects;
-        if projects {
-            (widths, titles) = if wide {
-                (
-                    vec![Min(6), Length(16), Length(7), Length(17)],
-                    vec!["Project", "Engine", "Edition", "Status"],
-                )
-            } else {
-                (
-                    vec![Min(6), Length(10), Length(17)],
-                    vec!["Project", "Engine", "Status"],
-                )
-            }
-        }
-        let header = Row::new(titles).fg(ui.controls.muted_foreground).bold();
+            .map(|r| self.offset + r as usize / self.pitch);
+        let pointer = if area.width < 55 { "▸ " } else { "▸  " };
+        let cols = columns(
+            app,
+            area.width.saturating_sub(pointer.chars().count() as u16),
+        );
+        let header = Row::new(cols.iter().map(|(name, _)| *name))
+            .fg(ui.controls.muted_foreground)
+            .bold();
         let rows = ids
             .iter()
             .enumerate()
             .skip(self.offset)
             .take(self.height)
             .map(|(i, id)| {
-                if projects {
-                    let row =
-                        super::projects::row(app, app.projects.get(id).unwrap(), area.width, wide);
-                    if hover == Some(i) {
-                        row.underlined()
-                    } else {
-                        row
-                    }
-                } else {
-                    row(app, id, version_width, wide, hover == Some(i), app.row == i)
-                }
+                row(app, id, &cols, hover == Some(i)).bottom_margin(self.pitch as u16 - 1)
             });
-        let highlight = if ui.controls.background == Color::Reset {
-            Style::new().bold()
-        } else {
-            Style::new().bg(ui.selection).bold()
-        };
-        let table = Table::new(rows, widths)
+        let table = Table::new(rows, cols.iter().map(|(_, w)| Length(*w)))
             .header(header)
-            .column_spacing(1)
-            .highlight_symbol("▶ ".fg(ui.controls.primary))
-            .row_highlight_style(highlight);
+            .column_spacing(0)
+            .highlight_symbol(pointer.fg(ui.controls.primary))
+            .row_highlight_style(ui.highlight(app.stacked()));
         let mut state = TableState::default()
             .with_selected((!ids.is_empty()).then_some(app.row.saturating_sub(self.offset)));
         ctx.with_buffer(area, |rect, buf| {
@@ -250,8 +262,8 @@ impl Component<App, Msg> for Builds {
                 MouseKind::Scroll(ScrollDirection::Down) => (app.row + 3).min(last),
                 MouseKind::Scroll(ScrollDirection::Up) => app.row.saturating_sub(3),
                 MouseKind::Click(MouseButton::Left) if mouse.row > ctx.area().y => {
-                    let row = self.offset + usize::from(mouse.row - ctx.area().y - 1);
-                    if row > last {
+                    let row = self.offset + usize::from(mouse.row - ctx.area().y - 1) / self.pitch;
+                    if row > last || row >= self.offset + self.height {
                         return EventResult::Ignored;
                     }
                     row

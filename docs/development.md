@@ -35,9 +35,12 @@ python3 tests/launch_smoke.py target/debug/gdvm
 python3 tests/projects_smoke.py target/debug/gdvm
 python3 tests/launch_smoke.py target/release/gdvm
 python3 tests/projects_smoke.py target/release/gdvm target/frames
+python3 tests/projects_smoke.py target/release/gdvm target/stacked-frames --stacked
 ```
 
-The optional output directory receives plain and ANSI tmux captures. The fixture serves local ZIP and TPZ files, records each mock editor’s working directory and checks shared installs, pin changes, forgetting, switching and restoring the working directory, desktop folder opening, a validated range retry, cancellation and restart. It also checks direct game launches, release notes, pin review and an optional change to the global default after a side-by-side install. Keep captures isolated from personal settings. The [terminal review](screenshots/workflows.md) uses these frames.
+The default run uses a configuration without a layout preference and checks that it opens in Split. Pass `--stacked` to run the same workflows in Stacked. The optional output directory receives plain and ANSI tmux captures. Use a tmux version with `capture-pane -N` to preserve backgrounds through the last column.
+
+The fixture serves local ZIP and TPZ files, records each mock editor’s working directory and checks shared installs, pin changes, forgetting, switching and restoring the working directory, desktop folder opening, a validated range retry, cancellation and restart. It also checks direct game launches, release notes, pin review and an optional change to the global default after a side-by-side install. Keep captures isolated from personal settings. The [terminal review](screenshots/workflows.md) uses these frames.
 
 - `src/app/downloads.rs` owns session operations and launch consumers. Wait for the installer worker to return before releasing its slot. Cancellation checks stop before the publication or rollback section. Progress messages must never block cleanup.
 - `src/core/installer/transfer.rs` keeps interrupted transfers in session-owned temporary files. A strong ETag, matching range and full SHA-512 verification protect resumed downloads. The queue shares the saved `download_limit_kib` value with its active worker. Zero means unlimited.
