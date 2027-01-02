@@ -47,7 +47,11 @@ pub(super) enum Job {
         project: Box<Project>,
         id: Option<String>,
     },
-    Folder(PathBuf),
+    Directory {
+        path: PathBuf,
+        project: bool,
+    },
+    Folder(crate::core::desktop::Desktop, PathBuf),
     Browser(String),
     UpdateDefault {
         id: String,
@@ -87,6 +91,7 @@ pub(super) enum Outcome {
 pub(super) struct Library {
     pub builds: Vec<crate::core::library::Entry>,
     pub global: Option<String>,
+    pub current_project: Option<PathBuf>,
     pub pin: Result<Option<(PathBuf, String)>>,
     pub local: Option<String>,
     pub state: github::PinState,
@@ -112,6 +117,7 @@ impl Library {
         Ok(Self {
             builds,
             global,
+            current_project: paths.nearest_project().and_then(|p| p.canonicalize().ok()),
             pin,
             local,
             state,
@@ -206,7 +212,13 @@ impl Job {
             Self::InspectProject(_) => "Check project".into(),
             Self::InspectRoot(_) => "Check directory".into(),
             Self::Browser(_) => "Open release in browser".into(),
-            Self::Folder(_) => "Open folder".into(),
+            Self::Directory { project, .. } => if *project {
+                "Set working directory"
+            } else {
+                "Restore startup directory"
+            }
+            .into(),
+            Self::Folder(desktop, _) => format!("Open in {}", desktop.label()),
             Self::OpenProject {
                 id,
                 project,
@@ -323,16 +335,32 @@ impl Job {
                 })
                 .await?;
             }
-            Self::Folder(_) | Self::Browser(_) => {
+            Self::Directory { path, project } => {
                 return tokio::task::spawn_blocking(move || {
-                    let path = match self {
-                        Self::Folder(path) => {
-                            anyhow::ensure!(path.is_dir(), "Project directory missing");
-                            path.into_os_string()
-                        }
-                        Self::Browser(url) => url.into(),
-                        _ => unreachable!(),
-                    };
+                    std::fs::read_dir(&path)
+                        .with_context(|| format!("Cannot access {}", path.display()))?;
+                    if project {
+                        anyhow::ensure!(
+                            path.join("project.godot").is_file() && path.canonicalize()? == path,
+                            "Project missing or moved at {}",
+                            path.display()
+                        );
+                    }
+                    let mut local = paths;
+                    local.cwd = path;
+                    Ok(Outcome::Changed(Box::new(Library::read(&local)?)))
+                })
+                .await?;
+            }
+            Self::Folder(desktop, path) => {
+                return tokio::task::spawn_blocking(move || {
+                    desktop.open(&path)?;
+                    Ok(Outcome::OpenedFolder)
+                })
+                .await?;
+            }
+            Self::Browser(path) => {
+                return tokio::task::spawn_blocking(move || {
                     let program = if cfg!(windows) {
                         "explorer.exe"
                     } else if cfg!(target_os = "macos") {

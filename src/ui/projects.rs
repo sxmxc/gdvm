@@ -80,6 +80,13 @@ pub(super) fn browser(ctx: &mut Surface<'_>, app: &App, area: Rect) {
         filter,
     );
     ctx.component("builds", builds::Builds::default(), table);
+    let actions = if app.paths.cwd != app.startup_dir {
+        let [buttons, reset] = Layout::horizontal([Min(0), Length(13)]).areas(actions);
+        action(ctx, 'H', "[H] Restore", reset, app.progress.is_some());
+        buttons
+    } else {
+        actions
+    };
     let [add, refresh] = Layout::horizontal([Fill(1); 2]).areas(actions);
     action(ctx, 'r', "[r] Register", add, false);
     action(ctx, 'f', "[f] Refresh", refresh, false);
@@ -106,6 +113,16 @@ pub(super) fn browser(ctx: &mut Surface<'_>, app: &App, area: Rect) {
             .find(s, false)
             .or_else(|| app.downloads.find(s, true))
     });
+    let [info, directory, primary, second, third, lower, manage] = Layout::vertical([
+        Min(0),
+        Length(1),
+        Length(1),
+        Length(1),
+        Length(1),
+        Length(1),
+        Length(1),
+    ])
+    .areas(inner);
     let mut lines = vec![];
     let width = inner.width as usize;
     lines.push(Line::from(
@@ -149,17 +166,6 @@ pub(super) fn browser(ctx: &mut Surface<'_>, app: &App, area: Rect) {
             last.fg(ui.controls.foreground),
         ]));
     }
-    lines.push(Line::from(
-        "Project directory".fg(ui.controls.muted_foreground),
-    ));
-    lines.push(Line::raw(middle(&app.paths.display_path(&p.path), width)));
-    if let Some((dir, _)) = &p.pin {
-        lines.push(Line::from("Version file".fg(ui.controls.muted_foreground)));
-        lines.push(Line::raw(middle(
-            &app.paths.display_path(&dir.join(".godot-version")),
-            width,
-        )))
-    }
     if let Some(warning) = p
         .error
         .clone()
@@ -170,15 +176,27 @@ pub(super) fn browser(ctx: &mut Surface<'_>, app: &App, area: Rect) {
             Line::from(middle(&warning, width).fg(ui.controls.warning)),
         )
     }
-    let [info, primary, second, third, lower, manage] = Layout::vertical([
-        Min(0),
-        Length(1),
-        Length(1),
-        Length(1),
-        Length(1),
-        Length(1),
-    ])
-    .areas(inner);
+    let space = (info.height as usize).saturating_sub(lines.len());
+    let mut location = |label: &'static str, path: &std::path::Path, separate: bool| {
+        let value = app.paths.display_path(path);
+        if separate {
+            lines.push(Line::from(label.fg(ui.controls.muted_foreground)));
+            lines.push(Line::raw(middle(&value, width)));
+        } else {
+            lines.push(Line::from(vec![
+                format!("{label}  ").fg(ui.controls.muted_foreground),
+                middle(&value, width.saturating_sub(label.len() + 2)).fg(ui.controls.foreground),
+            ]));
+        }
+    };
+    location(
+        "Project directory",
+        &p.path,
+        space >= 3 || p.pin.is_none() && space >= 2,
+    );
+    if let Some((dir, _)) = &p.pin {
+        location("Version file", &dir.join(".godot-version"), space >= 4);
+    }
     ctx.paint_widget(Paragraph::new(lines), info);
     let [paths, forget] = Layout::horizontal([Fill(1); 2]).areas(manage);
     action(ctx, 'P', "[P] Full paths", paths, false);
@@ -187,8 +205,26 @@ pub(super) fn browser(ctx: &mut Surface<'_>, app: &App, area: Rect) {
         action(ctx, 'L', "[Enter] Locate", primary, false);
         return;
     }
-    let [folder, other] = Layout::horizontal([Fill(1); 2]).areas(second);
-    action(ctx, 'o', "[o] Folder", folder, false);
+    action(
+        ctx,
+        'o',
+        "[o] Set working directory",
+        directory,
+        app.progress.is_some(),
+    );
+    let other = if let Some(desktop) = app.desktop {
+        let [folder, other] = Layout::horizontal([Length(16), Min(0)]).areas(second);
+        action(
+            ctx,
+            'O',
+            &format!("[O] {}", desktop.label()),
+            folder,
+            app.progress.is_some(),
+        );
+        other
+    } else {
+        second
+    };
     if p.error.is_some() {
         return;
     }

@@ -12,7 +12,9 @@ use std::{
     io::{Read, Write},
     path::{Path, PathBuf},
 };
-use tokio::{io::AsyncWriteExt, sync::mpsc::Sender, task::spawn_blocking};
+mod transfer;
+use tokio::{sync::mpsc::Sender, task::spawn_blocking};
+pub use transfer::Partial;
 
 #[derive(Clone, Debug)]
 pub enum Progress {
@@ -120,13 +122,14 @@ async fn download(
     templates: bool,
     tx: &Sender<Progress>,
     cancel: &Cancel,
+    retry: &mut Option<Partial>,
+    limit: &std::sync::atomic::AtomicU32,
 ) -> Result<(PathBuf, String)> {
     let _ = tx.try_send(Progress::Stage("Fetching GitHub release"));
     let tag = id.strip_suffix("-mono").unwrap_or(id);
     let release = cancel.network(github::release(paths, tag)).await?;
     let name = github::filename(id, templates)?;
-    let url = release.asset(&name)?;
-    let client = github::client()?;
+    let asset = release.metadata(&name)?;
     let _ = tx.try_send(Progress::Stage("Reading SHA512-SUMS.txt"));
     let sums = checksums(paths, &release, &name, cancel).await?;
     let expected = verifier::checksum(&sums, &name)?;
@@ -141,45 +144,7 @@ async fn download(
             return Ok((dest, expected));
         }
     }
-    require_space(&paths.downloads(), release.metadata(&name)?.size)?;
-    let _ = tx.try_send(Progress::Stage("Connecting"));
-    let mut resp = cancel
-        .network(client.get(url).send())
-        .await?
-        .error_for_status()?;
-    let total = resp.content_length();
-    require_space(&paths.downloads(), total)?;
-    let _ = tx.try_send(Progress::Bytes(0, total));
-    let tmp = tempfile::NamedTempFile::new_in(paths.downloads())?;
-    let mut out =
-        tokio::io::BufWriter::with_capacity(256 * 1024, tokio::fs::File::from_std(tmp.reopen()?));
-    let mut digest = Sha512::new();
-    let mut bytes = 0;
-    // Flush in-flight Tokio file writes before dropping a temporary file,
-    // including on cancellation or a failed network read.
-    let transfer: Result<()> = async {
-        while let Some(chunk) = cancel.network(resp.chunk()).await? {
-            digest.update(&chunk);
-            out.write_all(&chunk).await?;
-            bytes += chunk.len() as u64;
-            if tx.capacity() > 6 {
-                let _ = tx.try_send(Progress::Bytes(bytes, total));
-            }
-        }
-        Ok(())
-    }
-    .await;
-    out.flush().await?;
-    transfer?;
-    drop(out);
-    let _ = tx.try_send(Progress::Bytes(bytes, total));
-    let _ = tx.try_send(Progress::Stage("Checking archive SHA-512"));
-    ensure!(
-        hex::encode(digest.finalize()) == expected,
-        "Archive SHA-512 mismatch"
-    );
-    cancel.check()?;
-    tmp.persist(&dest)?;
+    transfer::fetch(asset, &dest, &expected, tx, cancel, retry, limit).await?;
     Ok((dest, expected))
 }
 
@@ -301,12 +266,25 @@ fn find_binary(dir: &Path) -> Result<Option<PathBuf>> {
     }
     Ok(None)
 }
+#[cfg(test)]
 pub async fn install(
     paths: Paths,
     id: String,
     templates: bool,
     tx: Sender<Progress>,
     cancel: Cancel,
+) -> Result<()> {
+    let limit = paths.settings.download_limit_kib.into();
+    install_queued(paths, id, templates, tx, cancel, &mut None, &limit).await
+}
+pub async fn install_queued(
+    paths: Paths,
+    id: String,
+    templates: bool,
+    tx: Sender<Progress>,
+    cancel: Cancel,
+    retry: &mut Option<Partial>,
+    limit: &std::sync::atomic::AtomicU32,
 ) -> Result<()> {
     cancel.check()?;
     validate(&id)?;
@@ -331,7 +309,7 @@ pub async fn install(
             return build.check_binary();
         }
     }
-    let (archive, sha512) = download(&paths, &id, templates, &tx, &cancel).await?;
+    let (archive, sha512) = download(&paths, &id, templates, &tx, &cancel, retry, limit).await?;
     let _ = tx.try_send(Progress::Stage("Extracting and hashing files"));
     spawn_blocking(move || publish(paths, id, archive, sha512, existing, &tx, &cancel)).await?
 }

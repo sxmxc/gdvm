@@ -1,4 +1,5 @@
 pub mod command;
+pub mod desktop;
 pub mod github;
 pub mod installer;
 pub mod launch;

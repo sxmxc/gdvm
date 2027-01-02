@@ -272,6 +272,7 @@ async fn release_channels_are_exclusive() -> Result<()> {
         (KeyCode::Tab, "4.4-stable"),
         (KeyCode::Char('p'), "4.5-rc1"),
         (KeyCode::Char('p'), "4.5-beta2"),
+        (KeyCode::Char('p'), "4.5-dev1"),
         (KeyCode::Char('p'), "4.4-stable"),
     ] {
         let job = app.key(key).unwrap();
@@ -2492,5 +2493,137 @@ async fn replaced_template_links_and_modified_editors_are_protected() -> Result<
     fs::write(&binary, "edited")?;
     assert!(cleanup(&paths, &parts).is_err());
     assert!(tpl.path.exists() && binary.exists() && paths.archives()?.len() == 2);
+    Ok(())
+}
+
+#[tokio::test]
+async fn switch_project_directory_and_restore_without_changing_pins() -> Result<()> {
+    use crate::core::desktop::Desktop;
+    use std::fs;
+    let (_tmp, paths) = fixture()?;
+    let original = std::env::current_dir()?;
+    let a = project_at(&paths, "Glacier Ω", "4.4")?;
+    let b = project_at(&paths, "Second", "")?;
+    let parent = b.parent().unwrap().join(".godot-version");
+    fs::write(&parent, "4.5")?;
+    for id in ["4.4-stable", "4.5-stable"] {
+        managed(&paths, id)?;
+    }
+    paths.set_global(Some("4.4-stable".into()))?;
+    let mut app = App::new(paths.clone());
+    app.projects.rows = [&a, &b].map(|p| Project::inspect(&paths, p)).to_vec();
+    app.filter_mut().query = "absent".into();
+    for (i, dir, expected) in [(0, &a, "4.4-stable"), (1, &b, "4.5-stable")] {
+        app.update(Msg::Tab(Page::Projects));
+        app.row = i;
+        app.desktop = None;
+        assert!(app.key(KeyCode::Char('O')).is_none());
+        assert!(compact(&app).contains("Set working directory"));
+        if i == 1 {
+            app.desktop = Some(Desktop::Finder);
+            assert!(compact(&app).contains("[O] Finder"));
+            assert!(matches!(app.update(Msg::Action('O')),Some(Job::Folder(_,path)) if path==b));
+            assert_eq!(app.paths.cwd, a);
+        }
+        let job = app.update(Msg::Action('o')).unwrap();
+        run_job(&mut app, job).await;
+        assert_eq!(&app.paths.cwd, dir);
+        assert_eq!(app.projects.current.as_ref(), Some(dir));
+        assert!(app.page == Page::Installed);
+        assert_eq!(app.selected(), Some(expected));
+        assert!(compact(&app).contains(dir.file_name().unwrap().to_str().unwrap()));
+        assert_eq!(app.can_unpin(), i == 0);
+        assert!(app.editors.is_empty());
+    }
+    assert!(!b.join(".godot-version").exists());
+    app.row = app.ids().iter().position(|id| *id == "4.4-stable").unwrap();
+    app.key(KeyCode::Char('l'));
+    let job = app.update(Msg::Accept).unwrap();
+    run_job(&mut app, job).await;
+    assert_eq!(
+        fs::read_to_string(b.join(".godot-version"))?.trim(),
+        "4.4-stable"
+    );
+    assert_eq!(fs::read_to_string(&parent)?, "4.5");
+    assert_eq!(fs::read_to_string(a.join(".godot-version"))?, "4.4");
+    app.update(Msg::Tab(Page::Projects));
+    app.row = 0;
+    fs::rename(&a, a.with_file_name("moved"))?;
+    let job = app.key(KeyCode::Char('o')).unwrap();
+    run_job(&mut app, job).await;
+    assert!(app.notice.as_ref().unwrap().error);
+    assert_eq!(app.paths.cwd, b);
+    let job = app.key(KeyCode::Char('H')).unwrap();
+    run_job(&mut app, job).await;
+    assert_eq!(app.paths.cwd, paths.cwd);
+    assert!(app.local.is_none() && app.projects.current.is_none());
+    assert_eq!(app.selected(), Some("4.4-stable"));
+    assert_eq!(std::env::current_dir()?, original);
+    Ok(())
+}
+
+#[test]
+fn download_limit_settings() -> Result<()> {
+    let (_tmp, paths) = fixture()?;
+    let mut app = App::new(paths);
+    app.update(Msg::Tab(Page::Settings));
+    assert!(compact(&app).contains("Blank or 0 for unlimited"));
+    for invalid in ["-1", "1.2", "4294967296", "abc"] {
+        app.update(Msg::Setting(4, InputState::new(invalid)));
+        assert!(app.save_settings().is_none());
+        assert!(app.focus.contains_path([settings::FIELDS[4]]));
+        assert!(compact(&app).contains("Enter a whole number"));
+        assert_eq!(app.paths.settings.download_limit_kib, 0);
+    }
+    for (value, expected) in [("512", 512), ("0", 0), ("1024", 1024), ("", 0)] {
+        app.update(Msg::Setting(4, InputState::new(value)));
+        assert!(matches!(app.save_settings(), Some(Job::Refresh)));
+        assert!(!app.form.dirty(&app.paths));
+        let saved: crate::core::paths::Settings = toml::from_str(&std::fs::read_to_string(
+            app.paths.root.join("config.toml"),
+        )?)?;
+        assert_eq!(saved.download_limit_kib, expected);
+    }
+    Ok(())
+}
+
+#[tokio::test]
+async fn development_channel_persists_and_installs_without_templates() -> Result<()> {
+    use std::fs;
+    let (_tmp, paths) = fixture()?;
+    let mut app = App::new(paths);
+    assert_eq!(app.channel, Channel::Stable);
+    app.update(Msg::Tab(Page::Settings));
+    for _ in 0..3 {
+        app.key(KeyCode::Char('p'));
+    }
+    assert!(compact(&app).contains("Default channel: DEV"));
+    app.save_settings();
+    let mut paths = app.paths.clone();
+    paths.settings = toml::from_str(&fs::read_to_string(paths.root.join("config.toml"))?)?;
+    let id = "4.7-dev10";
+    cached_fixture(&paths, id, false, true)?;
+    let file = paths.cache().join(format!("{id}.json"));
+    let mut release: github::Release = serde_json::from_slice(&fs::read(&file)?)?;
+    release.assets.truncate(1);
+    fs::write(file, serde_json::to_vec(&release)?)?;
+    let mut app = App::new(paths);
+    assert_eq!(app.channel, Channel::Dev);
+    app.update(Msg::Tab(Page::Available));
+    app.releases = vec![id.to_owned()];
+    let job = app.key(KeyCode::Enter).unwrap();
+    run_job(&mut app, job).await;
+    let screen = compact(&app);
+    assert!(
+        screen.contains("Development build") && screen.contains("Export templates unavailable"),
+        "{screen}"
+    );
+    app.update(Msg::Toggle('t'));
+    assert!(!app.install_templates);
+    app.update(Msg::Accept);
+    drain_queue(&mut app).await;
+    assert!(app.usable(id));
+    assert_eq!(app.update_channel(id), Some(Channel::Dev));
+    assert_eq!(app.templates(id), TemplateStatus::Missing);
     Ok(())
 }

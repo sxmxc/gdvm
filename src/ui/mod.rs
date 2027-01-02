@@ -241,23 +241,10 @@ fn settings(ctx: &mut Surface<'_>, app: &App, area: Rect) {
     let panel = ui.panel(title, false).padding(Padding::horizontal(1));
     let inner = panel.inner(area);
     ctx.paint_widget(panel, area);
-    let [
-        options,
-        _,
-        fields,
-        rules,
-        token,
-        _,
-        command,
-        status,
-        _,
-        actions,
-    ] = Layout::vertical([
+    let [options, _, fields, _, command, status, _, actions] = Layout::vertical([
         Length(1),
         Max(1),
-        Length(6),
-        Length(1),
-        Length(1),
+        Length(9),
         Max(1),
         Length(1),
         Length(1),
@@ -298,7 +285,7 @@ fn settings(ctx: &mut Surface<'_>, app: &App, area: Rect) {
     );
     emphasize(ctx, channel, app.focus.contains_path(["channel"]));
     emphasize(ctx, theme, app.focus.contains_path(["theme"]));
-    let rows = Layout::vertical([Length(3); 2]).split(fields);
+    let rows = Layout::vertical([Length(3); 3]).split(fields);
     for (i, id) in FIELDS.iter().copied().enumerate() {
         let cols = Layout::horizontal([Fill(1); 2])
             .spacing(2)
@@ -307,6 +294,9 @@ fn settings(ctx: &mut Surface<'_>, app: &App, area: Rect) {
             move |a: &App| &a.form.fields[i],
             move |value| Msg::Setting(i, value),
         );
+        if i == 4 {
+            input = input.placeholder("Blank or 0 for unlimited");
+        }
         if i == 3 {
             input = input
                 .mask_char('•')
@@ -320,13 +310,14 @@ fn settings(ctx: &mut Surface<'_>, app: &App, area: Rect) {
             .map(|(_, message)| message.as_str());
         dialog::field(ctx, id, input, &app.form.fields[i], error, cols[i % 2]);
     }
+    let notes = Layout::horizontal([Fill(1); 2]).spacing(2).split(rows[2])[1];
+    let [rules, token] = Layout::vertical([Length(1), Length(2)]).areas(notes);
     ctx.paint_widget(
-        Paragraph::new("  Use absolute paths or ~/. Clear a path to restore its default.")
-            .fg(ui.controls.muted_foreground),
+        Paragraph::new("  Use absolute paths or ~/.").fg(ui.controls.muted_foreground),
         rules,
     );
     ctx.paint_widget(
-        Paragraph::new("  The GitHub token is stored in plain text in config.toml.")
+        Paragraph::new("  GitHub token is saved as\n  plain text in config.toml.")
             .fg(ui.controls.warning),
         token,
     );
@@ -708,6 +699,9 @@ fn inspector(ctx: &mut Surface<'_>, app: &App, id: &str, area: Rect) {
             }),
         ]),
     ];
+    if github::channel(id) == "DEV" && build.is_none_or(|b| !b.custom) {
+        meta.insert(1, Line::from("Development build".fg(ui.controls.warning)));
+    }
     let busy = app.progress.is_some();
     let stage = app.stage(id);
     let pending = app.downloads.using(id);
@@ -738,7 +732,7 @@ fn inspector(ctx: &mut Surface<'_>, app: &App, id: &str, area: Rect) {
         Length(extra),
     ])
     .areas(area);
-    let separate_labels = details.height >= 7;
+    let separate_labels = details.height as usize >= meta.len() + 4;
     for (label, location) in [
         (if build.is_some() { "Editor" } else { "Install" }, engine),
         ("Export", templates),

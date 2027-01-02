@@ -183,6 +183,8 @@ pub struct App {
     pub view: library::LibraryView,
     pub pin_unknown: bool,
     pub paths: Paths,
+    pub startup_dir: PathBuf,
+    pub desktop: Option<crate::core::desktop::Desktop>,
     pub builds: Vec<Entry>,
     pub releases: Vec<String>,
     pub page: Page,
@@ -241,6 +243,8 @@ impl App {
             pin_unknown: false,
             form: settings::Form::new(&paths),
             channel: paths.settings.channel,
+            startup_dir: paths.cwd.clone(),
+            desktop: crate::core::desktop::Desktop::detect(),
             paths,
             builds: vec![],
             releases: vec![],
@@ -459,6 +463,7 @@ impl App {
         self.builds = library.builds;
         self.downloads.reconcile(&self.paths, &self.builds);
         self.global = library.global;
+        self.projects.current = library.current_project;
         (self.pin_dir, self.pin_raw) = library
             .pin
             .unwrap_or_else(|err| {
@@ -795,6 +800,15 @@ impl App {
                     self.damaged_templates.remove(id);
                 }
                 self.report(message, false);
+                if let Job::Directory { path, .. } = &job {
+                    self.paths.cwd.clone_from(path);
+                    self.update(Msg::Tab(Page::Installed));
+                    self.clear_filters();
+                    self.apply_library(*library);
+                    self.select_preferred();
+                    self.scroll = self.row;
+                    return;
+                }
                 self.apply_library(*library);
                 match &job {
                     Job::Select { local: true, .. } => self.remember(self.projects.current.clone()),
@@ -904,7 +918,7 @@ impl App {
                         self.install_templates = false
                     }
                 }
-                't' => {
+                't' if self.preview.as_ref().is_some_and(|p| p.export.is_some()) => {
                     self.install_templates = !self.install_templates;
                     if self.install_templates && self.preview.as_ref().is_some_and(|p| !p.templates)
                     {
@@ -1202,6 +1216,8 @@ impl App {
         let discovery_changed = self.form.discovery != self.paths.settings.discovery;
         match self.form.save(&mut self.paths) {
             Ok(()) => {
+                self.downloads
+                    .set_limit(self.paths.settings.download_limit_kib);
                 self.channel = self.form.channel;
                 self.form = settings::Form::new(&self.paths);
                 self.focus = FocusState::intent(["channel"]);
@@ -1226,9 +1242,9 @@ impl App {
             Err(e) => {
                 if let Some(field) = e.downcast_ref::<crate::core::paths::DirectoryField>() {
                     self.form.error = Some((field.0, e.root_cause().to_string()));
-                    self.focus = FocusState::intent([settings::FIELDS[field.0]]);
                 }
-                if self.form.error.is_some() {
+                if let Some((field, _)) = &self.form.error {
+                    self.focus = FocusState::intent([settings::FIELDS[*field]]);
                     self.log(format!("ERROR  Save settings · {e:#}"));
                 } else {
                     self.report(format!("Save settings · {e:#}"), true);
@@ -1265,6 +1281,12 @@ impl App {
                 }
                 self.open(Modal::Downloads);
                 return None;
+            }
+            KeyCode::Char('H') if self.page != Page::Settings && self.progress.is_none() => {
+                return (self.paths.cwd != self.startup_dir).then(|| Job::Directory {
+                    path: self.startup_dir.clone(),
+                    project: false,
+                });
             }
             KeyCode::Char('c') if self.progress.is_none() => {
                 if self.downloads.busy() {
@@ -1585,9 +1607,14 @@ pub async fn start(paths: Paths) -> Result<()> {
             if revision != app.library_revision && matches!(result, Ok(Outcome::Changed(_))) {
                 // Re-read off the terminal task if an installation won the race.
                 revision = app.library_revision;
+                let refresh = if matches!(job, Job::Directory { .. }) {
+                    job.clone()
+                } else {
+                    Job::Refresh
+                };
                 task = Some((
                     job,
-                    tokio::spawn(Job::Refresh.run(app.paths.clone(), tx.clone())),
+                    tokio::spawn(refresh.run(app.paths.clone(), tx.clone())),
                 ));
             } else {
                 app.finish(job, result)

@@ -65,7 +65,6 @@ impl App {
             }
         }
         let paths = &self.paths;
-        self.projects.current = paths.nearest_project().and_then(|p| p.canonicalize().ok());
         for reg in &self.projects.registry.projects {
             let mut project = Project {
                 path: reg.path.clone(),
@@ -331,7 +330,13 @@ impl App {
                 self.projects.detected = None;
                 self.open(Modal::ProjectPath)
             }
-            KeyCode::Char('o') if !p.missing => return Some(Job::Folder(p.path)),
+            KeyCode::Char('o') => {
+                return Some(Job::Directory {
+                    path: p.path,
+                    project: true,
+                });
+            }
+            KeyCode::Char('O') if !p.missing => return Some(Job::Folder(self.desktop?, p.path)),
             _ if p.error.is_some() => self.report(p.error?, true),
             KeyCode::Char('u') if p.owns_pin() => self.open(Modal::ProjectUnpin),
             KeyCode::Char('l' | 'w') | KeyCode::Enter if id.is_none() || key != KeyCode::Enter => {

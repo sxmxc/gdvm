@@ -153,6 +153,8 @@ async fn exact_pin_lookup_requires_the_platform_asset() -> Result<()> {
         ("4.0-stable", "-mono", PinState::Official),
         ("4.2-rc1", "", PinState::Official),
         ("4.3-beta10", "-mono", PinState::Official),
+        ("4.6-dev3", "-mono", PinState::Official),
+        ("4.6-dev4", "-mono", PinState::Unavailable),
         ("4.3-stable", "-mono", PinState::Unavailable),
         ("4.2-stable", "", PinState::Unavailable),
     ] {
@@ -225,5 +227,26 @@ async fn release_notes_survive_cache_and_use_official_pages_only() -> Result<()>
         notes.page(tag).as_deref(),
         Some("https://github.com/godotengine/godot-builds/releases/tag/4.6-rc2")
     );
+    Ok(())
+}
+
+#[test]
+fn development_catalog_requires_matching_assets_and_orders_numerically() -> Result<()> {
+    let (_tmp, paths) = fixture()?;
+    let rows = [
+        release_json("4.7-dev2", &["", "-mono"]),
+        release_json("4.7-dev10", &["-mono"]),
+        release_json("4.7-dev11", &[]),
+        release_json("4.7-beta1", &[""]),
+    ];
+    save(
+        &paths.cache().join(source(true).1),
+        serde_json::to_vec(&rows)?,
+    )?;
+    let dev = cached_catalog(&paths, Channel::Dev).unwrap();
+    assert_eq!(dev.ids, ["4.7-dev10-mono", "4.7-dev2", "4.7-dev2-mono"]);
+    assert_eq!(cached_pin(&paths, "4.7-dev10-mono"), PinState::Catalog);
+    assert_eq!(cached_pin(&paths, "4.7-dev10"), PinState::Unavailable);
+    assert_eq!(Channel::for_id("4.7-dev10-mono"), Some(Channel::Dev));
     Ok(())
 }
