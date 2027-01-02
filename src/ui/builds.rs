@@ -34,7 +34,20 @@ fn row(app: &App, id: &str, width: u16, wide: bool, hovered: bool, selected: boo
     let version = id.strip_suffix("-mono").unwrap_or(id);
     let mono = version != id;
     let active = app.local.as_deref() == Some(id);
-    let label = if let Some(stage) = app.stage(id) {
+    let queued = app.downloads.find(id, false).or_else(|| {
+        if wide {
+            None
+        } else {
+            app.downloads.find(id, true)
+        }
+    });
+    let label = if let Some(i) = queued {
+        let mut text = i.compact();
+        if i.templates {
+            text = format!("T {text}")
+        }
+        text.fg(ui.controls.primary)
+    } else if let Some(stage) = app.stage(id) {
         stage.fg(ui.controls.primary)
     } else if let Some(entry) = app.entry(id) {
         if let Some(problem) = &entry.problem {
@@ -81,13 +94,13 @@ fn row(app: &App, id: &str, width: u16, wide: bool, hovered: bool, selected: boo
         Cell::from(Line::from(status)),
     ];
     if wide {
-        cells.push(Cell::from(
-            if app.entry(id).is_some_and(|e| e.problem.is_none()) {
-                app.templates(id).label()
-            } else {
-                "—"
-            },
-        ));
+        cells.push(Cell::from(if let Some(i) = app.downloads.find(id, true) {
+            i.compact()
+        } else if app.entry(id).is_some_and(|e| e.problem.is_none()) {
+            app.templates(id).label().to_owned()
+        } else {
+            "—".to_owned()
+        }));
     }
     let row = Row::new(cells).height(1);
     if hovered { row.underlined() } else { row }
@@ -130,13 +143,39 @@ impl Component<App, Msg> for Builds {
             widths.push(Length(14));
             titles.push("Templates");
         }
+        let projects = app.page == super::Page::Projects;
+        if projects {
+            (widths, titles) = if wide {
+                (
+                    vec![Min(6), Length(16), Length(7), Length(17)],
+                    vec!["Project", "Engine", "Edition", "Status"],
+                )
+            } else {
+                (
+                    vec![Min(6), Length(10), Length(17)],
+                    vec!["Project", "Engine", "Status"],
+                )
+            }
+        }
         let header = Row::new(titles).fg(ui.controls.muted_foreground).bold();
         let rows = ids
             .iter()
             .enumerate()
             .skip(self.offset)
             .take(self.height)
-            .map(|(i, id)| row(app, id, version_width, wide, hover == Some(i), app.row == i));
+            .map(|(i, id)| {
+                if projects {
+                    let row =
+                        super::projects::row(app, app.projects.get(id).unwrap(), area.width, wide);
+                    if hover == Some(i) {
+                        row.underlined()
+                    } else {
+                        row
+                    }
+                } else {
+                    row(app, id, version_width, wide, hover == Some(i), app.row == i)
+                }
+            });
         let highlight = if ui.controls.background == Color::Reset {
             Style::new().bold()
         } else {

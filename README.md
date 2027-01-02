@@ -3,7 +3,7 @@
 [![Release workflow](https://github.com/sxmxc/gdvm/actions/workflows/release.yml/badge.svg)](https://github.com/sxmxc/gdvm/actions/workflows/release.yml)
 [![Latest release](https://img.shields.io/github/v/release/sxmxc/gdvm?label=latest)](https://github.com/sxmxc/gdvm/releases/latest)
 
-**gdvm** is a terminal app for managing Godot editors and export templates. Install several versions side by side, pick a default, and pin projects that need a different version.
+**gdvm** is a terminal app for managing Godot editors and export templates. Install several versions side by side, pick a default, and pin projects that need a different version. Open **Projects** to launch a registered project from anywhere.
 
 Run `gdvm`, select an installed editor with **↑** or **↓**, and press **Enter** to launch it. The **Build inspector** shows the selected editor, its file locations, and the actions you can take.
 
@@ -43,14 +43,57 @@ If you downloaded the Windows ZIP, extract the [latest Windows release](https://
 
 1. Run `gdvm` and press **Tab** to open **Available Releases**.
 2. Press **m** to cycle through all builds, Standard, and .NET/Mono. For a C# project, choose .NET/Mono.
-3. Press **/**, type a version such as `4.5`, and press **Enter** to search. Press **Enter** on an available build to review the archive size and free space, then **y** to install it.
-4. Once the installation finishes, press **Enter** again or click **Launch**. Press **t** to review the matching export template download and **y** to confirm.
+3. Press **/**, type a version such as `4.5`, and press **Enter** to search. Press **Enter** on an available build to review its downloads and free space.
+4. The editor is selected initially. Use **Tab** and **Space** or click to add export templates. Press **y** to install or add to the queue.
+5. Once the editor is installed, press **Enter** to launch it. Use **t** to get or compare templates later.
 
 If the current folder or one of its parents contains `project.godot`, gdvm opens the nearest project in the editor. Otherwise, Godot opens its Project Manager. You can quit gdvm with **q** and keep working in Godot. You can also launch another editor while the first starts. If an editor exits with an error, press **a** to see the executable path, exit status and any captured stderr. A running notification means the process was still running after three seconds. It does not guarantee the editor window opened.
 
-![Available Releases filtered to .NET/Mono, with 4.5.1 ready to install and 4.5 missing its export templates](docs/screenshots/available.png)
+![Available Releases with Standard and .NET editors](docs/screenshots/available.png)
 
-Here the selected build is `4.5.1-stable-mono`. The `-mono` suffix identifies the .NET edition. The inspector shows whether export templates are installed or missing.
+### Manage downloads
+
+The total excludes verified cache hits and shared queue items. Allow additional space for extraction. gdvm checks the cache, editor and template destinations separately and checks space again during installation.
+
+Keep browsing, launch an installed editor or add more versions. To add templates to a queued editor, select its row in Available Releases and press **i**. A progress row appears above the footer while work is pending. Press **D** (Shift+d) or click the row to open **Downloads**. Use the arrows or mouse to select an item, **x** to cancel, **r** to retry a failure, **c** to clear installed and cancelled rows, and **Esc** to return. Press **a** outside the dialog for Activity.
+
+![Downloads with an active editor and queued templates](docs/screenshots/downloads.png)
+
+gdvm installs one component at a time. A failed editor blocks its templates until you retry the editor. Other builds continue. If only templates fail, the editor remains usable. Cancellation keeps verified archives and waits for safe cleanup. You can confirm cancellation of unfinished work with **q** or **Ctrl+C**, or keep downloading. The queue lasts for this session. Launched editors keep running.
+
+### Manage projects
+
+Press **Tab** twice from Installed. Use **/** to search names or paths, **Esc** to reset, and **f** to refresh discovery, pins and editor health.
+
+![Projects with a missing editor and several ready projects](docs/screenshots/projects.png)
+
+| On Projects | Action |
+| --- | --- |
+| **r** | Enter a directory or a `project.godot` path. Check the detected project and confirm registration. |
+| **Enter** | Open with the resolved editor, review a missing editor installation, choose an editor if none is configured, or locate a missing project (**L** also locates it). |
+| **w** | Open once with a different installed editor. Pins and the global default stay unchanged. |
+| **l** / **u** | Choose and confirm a pin at the project root, or remove just that root’s pin. |
+| **t** | Install or compare export templates for the resolved official editor. |
+| **o** / **P** | Open the directory in the system file manager or inspect full paths. |
+| **R** | Register a missing custom editor, including one with an official-looking ID. |
+| **d** | Forget and exclude this path from discovery. Register again with **r** to restore it. Files and Godot’s list stay unchanged. |
+
+Resolution starts at the selected project’s root, follows the nearest parent pin, then uses the global default if there is no pin. Removing a root pin can reveal a parent pin. Compatibility hints can trigger a warning about a major/minor difference or a .NET requirement. They never choose an exact version or write a pin.
+
+For a missing official editor, **Enter** checks the exact build and edition. Review the components and **Open project after installation** before confirming. Projects can share the same download. Each requested launch waits for its selected components. A failure, cancellation or changed requirement cancels that launch. Use **Enter** again after recovery. Missing templates alone never prevent editing.
+
+![Project setup with export templates and automatic launch selected](docs/screenshots/setup.png)
+
+[Browse the terminal walkthrough](docs/screenshots/workflows.md) for registration, retry and compact layouts.
+
+### Choose discovery sources
+
+In **Settings**, press **j**. Use **Tab** and **Space** for discovery preferences. Press **a** to add a directory, **d** to remove the selected root, or **f** to rescan saved roots. Return with **Esc**, then **s** to save or **d** to discard. Scans stop at project boundaries and skip generated directories, symbolic links and Windows junctions. Register nested demos explicitly.
+
+- gdvm reads [Godot 4 project lists](https://github.com/godotengine/godot/blob/4.5/editor/project_manager/project_list.cpp) in `projects.cfg` and [Godot 3 project entries](https://github.com/godotengine/godot/blob/3.x/editor/project_manager.cpp) in `editor_settings*.tres`. It never writes to either.
+- gdvm checks [Godot’s data and settings directories](https://docs.godotengine.org/en/stable/tutorials/io/data_paths.html#editor-data-paths), including Linux XDG overrides, standard Flatpak locations and discoverable `editor_data` beside known editors. Use **r** for other portable installations, custom paths or unsupported registry formats. Opening folders requires a desktop file manager.
+- Starting inside a project or subfolder makes the nearest project available for the session. By default, launching or pinning it remembers it. Disable this in Project discovery if you prefer manual registration.
+- Preferences live in `~/.gdvm/config.toml`. Registrations, discovery sources and exclusions live in `~/.gdvm/projects.toml`. Removing a scan root drops entries known only through it. Disconnected projects remain listed. If the registry is malformed, repair it and restart before saving registrations.
 
 ### Navigate the release table
 
@@ -92,12 +135,13 @@ Commit `.godot-version` to share the pin with your team. Each developer needs to
 
 | On the Installed tab | What happens |
 | --- | --- |
+| **j** · Pinned projects | Inspect known local and inherited pins and jump to a project. A **+** indicates partial results. Default-only users are excluded. |
 | **f** · Refresh | Rescan the library after restoring a manifest, editor or template directory. |
 | **t** · Export templates | Review a download to install missing templates or compare existing files with an official archive. |
 | **r** · Register custom | Add an editor you already have on disk. |
 | **v** · Verify | Check installed files and any remaining download archives against the SHA-512 hashes recorded at installation or registration. This works offline. |
 | **c** · Clear cache | Review and confirm deletion of downloaded Godot ZIP and TPZ archives. Installed editors and templates stay in place. |
-| **d** · Remove | Confirm removal of a managed editor or unregister a custom build. Custom files, templates, downloads, and project pins stay in place. Removing the default also clears the global selection. |
+| **d** · Remove | Confirm removal of a managed editor or unregister a custom build. Custom files, templates, downloads, and project pins stay in place. Review affected pins before confirming. Removing the default also clears the global selection. |
 
 Before extracting an official download, gdvm checks it against the release's `SHA512-SUMS.txt`. It checks cached archives again before reuse. For custom builds, verification tells you whether the files have changed since registration.
 
@@ -115,7 +159,7 @@ Press **t** on an official editor and review the confirmation. gdvm installs tem
 
 Press **r** on **Installed**. Give the build a unique ID, enter the path to its executable, and optionally supply an export template directory. Use an ID ending in `-mono` for a .NET build.
 
-![Register custom build with the nightly executable entered and the Register button focused](docs/screenshots/register.png)
+![Register custom build with the studio-nightly version ID](docs/screenshots/register.png)
 
 In a dialog, **Tab** and **Shift+Tab** move between fields and buttons. **←** and **→** move the caret in text fields and switch focus on buttons. Press **Enter** to submit a field or activate the focused button. **Esc** cancels. Confirmation dialogs start on **Cancel**. Press **y** to confirm or **n** to cancel.
 
@@ -135,19 +179,19 @@ Select a preview to see it at full size.
 
 | Terminal | Nord |
 | --- | --- |
-| [![Installed editors in the Terminal theme](docs/screenshots/themes/terminal.png)](docs/screenshots/themes/terminal.png) | [![Installed editors in the Nord theme](docs/screenshots/themes/nord.png)](docs/screenshots/themes/nord.png) |
+| [![Projects in the Terminal theme](docs/screenshots/themes/terminal.png)](docs/screenshots/themes/terminal.png) | [![Projects in the Nord theme](docs/screenshots/themes/nord.png)](docs/screenshots/themes/nord.png) |
 
 | Light | Tokyo Night |
 | --- | --- |
-| [![Installed editors in the Light theme](docs/screenshots/themes/light.png)](docs/screenshots/themes/light.png) | [![Installed editors in the Tokyo Night theme](docs/screenshots/themes/tokyo-night.png)](docs/screenshots/themes/tokyo-night.png) |
+| [![Projects in the Light theme](docs/screenshots/themes/light.png)](docs/screenshots/themes/light.png) | [![Projects in the Tokyo Night theme](docs/screenshots/themes/tokyo-night.png)](docs/screenshots/themes/tokyo-night.png) |
 
 | Gruvbox | Dracula |
 | --- | --- |
-| [![Installed editors in the Gruvbox theme](docs/screenshots/themes/gruvbox.png)](docs/screenshots/themes/gruvbox.png) | [![Installed editors in the Dracula theme](docs/screenshots/themes/dracula.png)](docs/screenshots/themes/dracula.png) |
+| [![Projects in the Gruvbox theme](docs/screenshots/themes/gruvbox.png)](docs/screenshots/themes/gruvbox.png) | [![Projects in the Dracula theme](docs/screenshots/themes/dracula.png)](docs/screenshots/themes/dracula.png) |
 
 | Solarized Dark | Solarized Light |
 | --- | --- |
-| [![Installed editors in the Solarized Dark theme](docs/screenshots/themes/solarized-dark.png)](docs/screenshots/themes/solarized-dark.png) | [![Installed editors in the Solarized Light theme](docs/screenshots/themes/solarized-light.png)](docs/screenshots/themes/solarized-light.png) |
+| [![Projects in the Solarized Dark theme](docs/screenshots/themes/solarized-dark.png)](docs/screenshots/themes/solarized-dark.png) | [![Projects in the Solarized Light theme](docs/screenshots/themes/solarized-light.png)](docs/screenshots/themes/solarized-light.png) |
 
 ### Run Godot from a terminal
 
