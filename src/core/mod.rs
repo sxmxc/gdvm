@@ -4,6 +4,7 @@ pub mod installer;
 pub mod launch;
 pub mod library;
 pub mod paths;
+pub mod projects;
 pub mod templates;
 pub mod verifier;
 pub mod version;

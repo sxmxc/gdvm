@@ -63,17 +63,25 @@ fn drain(mut reader: impl Read) -> String {
 }
 
 impl Paths {
+    pub fn nearest_project(&self) -> Option<&std::path::Path> {
+        self.cwd
+            .ancestors()
+            .find(|dir| dir.join("project.godot").is_file())
+    }
     pub fn launch(&self, id: &str) -> Result<Editor> {
+        self.launch_at(id, self.nearest_project())
+    }
+    pub fn launch_at(&self, id: &str, project: Option<&std::path::Path>) -> Result<Editor> {
         let build = self.load(id)?;
         build
             .check_binary()
             .with_context(|| format!("Cannot start {id} at {}", build.binary.display()))?;
         let mut command = Command::new(&build.binary);
-        if let Some(project) = self
-            .cwd
-            .ancestors()
-            .find(|dir| dir.join("project.godot").is_file())
-        {
+        if let Some(project) = project {
+            anyhow::ensure!(
+                project.join("project.godot").is_file(),
+                "Project no longer available"
+            );
             command.current_dir(project).arg("--editor");
         } else {
             command.current_dir(&self.cwd).arg("--project-manager");

@@ -14,6 +14,7 @@ pub const FIELDS: [&str; 4] = [
 ];
 
 pub struct Form {
+    pub discovery: crate::core::projects::Preferences,
     original: [String; 4],
     pub error: Option<(usize, String)>,
     pub fields: [InputState; 4],
@@ -38,6 +39,7 @@ impl Form {
             }
         });
         Self {
+            discovery: paths.settings.discovery.clone(),
             fields: original.each_ref().map(InputState::new),
             original,
             error: None,
@@ -48,8 +50,12 @@ impl Form {
         }
     }
 
+    pub fn directories_changed(&self) -> bool {
+        (0..3).any(|i| self.fields[i].value() != self.original[i])
+    }
     pub fn dirty(&self, paths: &Paths) -> bool {
         self.command != paths.settings.godot_command.is_some()
+            || self.discovery != paths.settings.discovery
             || self.channel != paths.settings.channel
             || self.theme != paths.settings.theme
             || self
@@ -79,6 +85,7 @@ impl Form {
         let token = self.fields[3].value().trim();
         paths.save_settings(
             Settings {
+                discovery: self.discovery.clone(),
                 godot_command: None,
                 versions_dir: directory(0, paths.root.join("versions"))?,
                 cache_dir: directory(1, paths.root.join("cache"))?,

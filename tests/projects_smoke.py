@@ -1,0 +1,307 @@
+"""Linux x86-64 tmux workflow with temporary Godot data and a loopback release."""
+import hashlib
+from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
+import io
+import json
+from pathlib import Path
+import shlex
+import subprocess
+import sys
+import tempfile
+import threading
+import time
+import zipfile
+
+
+def put(file, text):
+    file.parent.mkdir(parents=True, exist_ok=True)
+    file.write_text(text)
+
+
+def archive(files):
+    data = io.BytesIO()
+    with zipfile.ZipFile(data, 'w') as z:
+        for name, body in files.items():
+            z.writestr(name, body)
+    return data.getvalue()
+
+
+def smoke(binary, home, captures):
+    gdvm = home / ".gdvm"
+    games = home / "Games"
+    editor = '#!/bin/sh\ntest "$1" = --editor || exit 1\npwd >> launched\n'
+    for build in ["4.4.1-stable", "4.5-stable", "4.5-stable-mono"]:
+        directory = gdvm / "versions" / build
+        exe = directory / "engine/Godot"
+        put(exe, editor)
+        exe.chmod(0o700)
+        put(directory / "manifest.json", json.dumps({
+            "id": build, "binary": str(exe), "custom": False,
+            "templates": str(home / "exports" / build),
+            "engine": {"installed": "", "sha512": "",
+                       "archive": f"Godot_v{build}_linux.x86_64.zip"}}))
+    put(gdvm / "config.toml", 'default = "4.5-stable"\n[discovery]\nroots = ["'
+        + str(games) + '"]\n')
+    for name, pin in [("Harbor", "4.4.1"), ("Avalon", "4.5.1"), ("Borealis", "4.5.1"),
+                      ("Café Racer", "4.5-mono"), ("Cirrus", "4.5.1"), ("Delta", "4.5.1"), ("Mirage", ""), ("Tidal Gardens", "4.4.1")]:
+        features = '"4.4"' if pin == "4.4.1" else '"4.5"'
+        if pin.endswith("-mono"):
+            features += ', "C#"'
+        put(games / name / "project.godot", '[application]\nconfig/name="' + name +
+            '"\nconfig/features=PackedStringArray(' + features + ', "Mobile")\n')
+        if pin:
+            put(games / name / ".godot-version", pin)
+    requests = []
+    gate = threading.Event()
+    assets = {}
+
+    class Server(BaseHTTPRequestHandler):
+        def log_message(self, *args):
+            pass
+
+        def do_GET(self):
+            name = self.path[1:]
+            requests.append(name)
+            if "4.6-" in name and requests.count(name) == 1:
+                self.send_error(503)
+                return
+            data = assets[name]
+            self.send_response(200)
+            self.send_header("Content-Length", str(len(data)))
+            self.end_headers()
+            try:
+                for offset in range(0, len(data), 65536):
+                    self.wfile.write(data[offset:offset + 65536])
+                    if offset >= len(data) // 2:
+                        gate.wait(15)
+                    elif not gate.is_set():
+                        time.sleep(.035)
+            except (BrokenPipeError, ConnectionResetError):
+                pass
+
+    http = ThreadingHTTPServer(("127.0.0.1", 0), Server)
+    threading.Thread(target=http.serve_forever, daemon=True).start()
+    url = f"http://127.0.0.1:{http.server_port}/"
+    releases = []
+    for tag in ["4.6-stable", "4.5.1-stable", "4.5-stable", "4.4.1-stable"]:
+        row = {"tag_name": tag, "assets": []}
+        sums = ""
+        for mono in ["", "mono_"]:
+            prefix = f"Godot_v{tag}_{mono}"
+            exe = prefix + ("linux_x86_64" if mono else "linux.x86_64")
+            name = exe + ".zip"
+            templates = prefix + "export_templates.tpz"
+            assets[name] = archive({exe: editor, "data.pck": bytes(8 << 20)})
+            assets[templates] = archive({
+                "templates/version.txt": tag.replace("-", ".") + (".mono" if mono else ""),
+                "templates/linux_debug.x86_64": bytes(1 << 20),
+                "templates/linux_release.x86_64": bytes(1 << 20)})
+            for file in [name, templates]:
+                sums += hashlib.sha512(assets[file]).hexdigest() + "  " + file + "\n"
+                row["assets"].append({"name": file, "size": len(assets[file]),
+                                      "browser_download_url": url + file})
+        put(gdvm / f"cache/{tag}-SHA512-SUMS.txt", sums)
+        put(gdvm / f"cache/{tag}.json", json.dumps(row))
+        releases.append(row)
+    put(gdvm / "cache/releases.json", json.dumps(releases))
+
+    def tmux(*args, check=True):
+        return subprocess.run(["tmux", "-S", str(home / "socket"), "-f", "/dev/null", *args],
+                              text=True, capture_output=True, check=check)
+
+    def keys(*args):
+        for key in args:
+            tmux("send-keys", key)
+            if key == "Escape":
+                time.sleep(.15)
+        time.sleep(.11 + len(args) * .045)
+
+    def frame():
+        return tmux("capture-pane", "-p").stdout
+
+    def wait(label, check=None):
+        until = time.monotonic() + 9
+        while time.monotonic() < until:
+            if check() if check else label in frame():
+                return
+            time.sleep(.05)
+        raise AssertionError(label + "\n" + frame())
+
+    def snap(name):
+        if captures:
+            captures.mkdir(exist_ok=True, parents=True)
+            (captures / (name + ".txt")).write_text(frame())
+            (captures / (name + ".ansi")).write_text(tmux("capture-pane", "-p", "-e").stdout)
+
+    def start(cwd=None):
+        tmux("new-session", "-d", "-x", "120", "-y", "28", "-c", str(cwd or games / "Harbor"),
+             shlex.join(["env", "-i", f"HOME={home}", "LANG=C.UTF-8", "TERM=tmux-256color",
+                         "PATH=/usr/bin:/bin", str(binary)]))
+        wait("Launch")
+        time.sleep(.25)
+
+    def quit():
+        keys("q")
+        wait("quit", lambda: tmux("has-session", check=False).returncode != 0)
+
+    try:
+        start()
+        snap("installed")
+        keys("r")
+        tmux("send-keys", "-l", "studio-nightly")
+        time.sleep(.55)
+        snap("register")
+        keys("Escape", "d")
+        wait("Tidal Gardens")
+        snap("remove")
+        keys("Escape", "Tab")
+        wait("4.6-stable")
+        snap("available")
+        keys("Enter")
+        wait("Total download")
+        keys("Tab", "Tab", "Space")
+        wait("10.0 MiB")
+        snap("install")
+        keys("Escape", "Tab")
+        wait("Missing editor")
+        snap("projects")
+        keys("l")
+        snap("change-engine")
+        keys("Escape", "r")
+        keys("Enter")
+        wait("Detected project")
+        snap("register-project")
+        keys("Escape", "Tab")
+        snap("settings")
+        keys("j")
+        snap("discovery")
+        keys("Escape", "BTab", "Enter")
+        wait("Open project after installation")
+        keys("Tab", "Tab", "Space")
+        wait("10.0 MiB")
+        snap("setup")
+        keys("y", "Down", "Enter")
+        wait("Add to queue")
+        keys("y", "Down")
+        wait("Downloading")
+        time.sleep(1.1)
+        snap("progress")
+        keys("Tab")
+        snap("background")
+        keys("BTab")
+        keys("D")
+        wait("Queued")
+        snap("downloads")
+        keys("Escape", "q")
+        wait("Continue downloading")
+        snap("quit")
+        keys("Escape", "Down", "Enter")
+        wait("Add to queue")
+        keys("y", "d")
+        wait("Forget project")
+        keys("y")
+        wait("Project forgotten")
+        keys("Enter")
+        wait("Add to queue")
+        assert "Delta" in frame()
+        keys("y")
+        put(games / "Delta/.godot-version", "4.5")
+        keys("Home")
+        gate.set()
+        for project in ["Avalon", "Borealis"]:
+            path = games / project
+            wait("launch " + project, lambda: (path / "launched").exists())
+            assert (path / "launched").read_text().splitlines() == [str(path)]
+        keys("a")
+        wait("requirement changed")
+        snap("cancelled-launch")
+        keys("Escape")
+        for project in ["Cirrus", "Delta"]:
+            assert not (games / project / "launched").exists()
+        assert requests == ["Godot_v4.5.1-stable_linux.x86_64.zip",
+                            "Godot_v4.5.1-stable_export_templates.tpz"], requests
+        keys("BTab", "Home", "Enter")
+        wait("Total download")
+        keys("y")
+        wait("failed")
+        keys("D")
+        wait("[r] Retry")
+        snap("failed")
+        gate.clear()
+        keys("r")
+        wait("Downloading")
+        snap("retry")
+        keys("x")
+        wait("Cancelled")
+        assert len(list((gdvm / "cache/downloads").iterdir())) == 2
+        keys("Escape", "Escape", "Enter")
+        wait("Total download")
+        keys("y")
+        wait("Downloading")
+        keys("Down", "Enter")
+        wait("Add to queue")
+        keys("y", "C-c")
+        wait("Continue downloading")
+        keys("y")
+        wait("cleanup", lambda: tmux("has-session", check=False).returncode != 0)
+        assert len(list((gdvm / "cache/downloads").iterdir())) == 2
+        gate.set()
+        start()
+        keys("Tab", "Tab")
+        assert "Cirrus" not in frame()
+        for w, h in [(80, 24), (100, 30), (160, 48)]:
+            tmux("resize-window", "-x", str(w), "-y", str(h))
+            time.sleep(.16)
+            snap(f"projects-{w}")
+        tmux("resize-window", "-x", "120", "-y", "40")
+        time.sleep(.2)
+        snap("projects-120")
+        tmux("resize-window", "-x", "120", "-y", "28")
+        time.sleep(.2)
+        for theme in ["terminal", "nord", "light", "tokyo-night", "gruvbox", "dracula",
+                      "solarized-dark", "solarized-light"]:
+            if theme != "terminal":
+                keys("Tab", "t", "s")
+                wait("Refresh installations complete")
+                keys("Escape", "BTab")
+            snap(theme)
+        quit()
+
+        # Registration outside the scan roots, including a restart and a
+        # temporary editor override, with GDVM in an unrelated directory.
+        manual = home / "External/Amber Sky"
+        put(manual / "project.godot", '[application]\nconfig/name="Amber Sky"\n')
+        start(home)
+        keys("Tab", "Tab", "r")
+        tmux("set-buffer", str(manual / "project.godot"))
+        tmux("paste-buffer", "-p")
+        time.sleep(.25)
+        keys("Enter")
+        wait("Detected project")
+        snap("manual")
+        keys("Enter")
+        wait("Project registered")
+        keys("l", "Home", "Enter")
+        wait("Write pin")
+        keys("y")
+        wait("saved pin", lambda: (manual / ".godot-version").exists())
+        quit()
+        start(home)
+        keys("Tab", "Tab", "Home")
+        wait("Amber Sky")
+        keys("w", "End", "Enter")
+        wait("manual launch", lambda: (manual / "launched").exists())
+        assert (manual / ".godot-version").read_text().strip() == "4.4.1-stable"
+        assert (manual / "launched").read_text().strip() == str(manual)
+        quit()
+    finally:
+        gate.set()
+        tmux("kill-server", check=False)
+        http.shutdown()
+        http.server_close()
+
+
+if __name__ == "__main__":
+    with tempfile.TemporaryDirectory() as tmp:
+        smoke(Path(sys.argv[1]).resolve(), Path(tmp), Path(sys.argv[2]) if len(sys.argv) > 2 else None)
+    print("Project discovery, shared setup, retry, cancellation and shutdown passed")

@@ -1,4 +1,4 @@
-use super::{App, Modal, Msg, Surface, Theme, middle, size};
+use super::{App, Modal, Msg, Surface, Theme, management, middle, size};
 use crate::app::{Page, REGISTER_FIELDS};
 use ratatui::{
     layout::{Constraint::*, Layout, Rect},
@@ -49,7 +49,9 @@ pub(super) fn field(
     if !focused && length > width {
         ctx.paint_widget(Clear, body);
         ctx.paint_widget(
-            Paragraph::new(middle(&value, width)).bg(ui.controls.background),
+            Paragraph::new(middle(&value, width))
+                .bg(ui.controls.background)
+                .fg(ui.controls.foreground),
             body,
         );
     } else if focused && width > 0 {
@@ -86,7 +88,18 @@ pub(super) struct Dialog {
 
 fn help(page: Page) -> String {
     let mut lines = match page {
+        Page::Projects => vec![
+            "↑↓ PgUp PgDn Home End   Select a project",
+            "/  Esc       Search name or path / reset",
+            "Enter        Open, locate or review missing editor",
+            "w / o        Open with another editor once / open folder",
+            "l / u        Change project pin / remove local pin",
+            "t / P        Templates / full paths",
+            "r / d / f    Register / forget / refresh discovery",
+            "R            Register a missing custom editor",
+        ],
         Page::Settings => vec![
+            "j            Project discovery and directories",
             "↑ ↓          Move between settings",
             "p / t        Default channel / preview theme",
             "g            Toggle the godot command",
@@ -105,6 +118,7 @@ fn help(page: Page) -> String {
                 vec![
                     "Enter / o    Launch selected editor once",
                     "r / d        Register / delete or unregister",
+                    "j            View pinned projects",
                 ]
             };
             rows.extend([
@@ -122,7 +136,8 @@ fn help(page: Page) -> String {
         "",
         "Tab / ⇧Tab   Switch views from the list or Default channel",
         "a / c        Activity / clear download cache",
-        "q            Quit after any active job",
+        "D            Downloads · x cancel, r retry, c clear finished",
+        "q            Quit · confirm cancellation if downloading",
         "",
         "▶ active or selected    ★ project pin    -mono C#/.NET",
     ]);
@@ -138,13 +153,25 @@ impl Dialog {
     }
 
     fn content(&self, app: &App) -> (&'static str, String, &'static str) {
-        let id = app.selected().unwrap_or_default();
+        let id = app
+            .dialog_id
+            .as_deref()
+            .or_else(|| app.selected())
+            .unwrap_or_default();
         let build = app.entry(id).and_then(|e| e.build.as_ref());
         let pin = app.paths.cwd.join(".godot-version");
         match self.kind {
             Modal::Help => ("Keyboard shortcuts", help(app.page), "Close"),
             Modal::Register => ("Register custom build", String::new(), "Register"),
-            Modal::Filter => ("Search builds", String::new(), "Apply"),
+            Modal::Filter => (
+                if app.page == Page::Projects {
+                    "Search projects · name or path"
+                } else {
+                    "Search builds"
+                },
+                String::new(),
+                "Apply",
+            ),
             Modal::Delete => {
                 let dir = app.paths.versions().join(id);
                 let (title, action) = if let Some(b) = build.filter(|b| b.custom) {
@@ -177,19 +204,46 @@ impl Dialog {
                 } else {
                     "unchanged"
                 };
-                let mut pins = if refs.files.is_empty() {
-                    "No matching .godot-version found in this tree or its parents.".to_owned()
+                let deps = &app.affected;
+                let other = refs
+                    .files
+                    .iter()
+                    .filter(|file| {
+                        !deps.iter().any(|p| {
+                            p.pin.as_ref().is_some_and(|(dir, _)| {
+                                crate::core::projects::same(&dir.join(".godot-version"), file)
+                            })
+                        })
+                    })
+                    .collect::<Vec<_>>();
+                let mut pins = if other.is_empty() {
+                    String::new()
                 } else {
                     format!(
                         "These .godot-version pins will remain and point to a missing editor:\n{}",
-                        refs.files
+                        other
                             .iter()
                             .map(|p| p.display().to_string())
                             .collect::<Vec<_>>()
                             .join("\n")
                     )
                 };
-                if refs.incomplete {
+                if !deps.is_empty() {
+                    pins.push_str("\nThese projects will need this editor or a new pin.\nTheir pins will remain unchanged.");
+                    for p in deps {
+                        pins.push_str(&format!(
+                            "\n{} · {} · {}",
+                            p.meta.name,
+                            p.source(None),
+                            app.paths.display_path(&p.path)
+                        ))
+                    }
+                }
+                if refs.incomplete
+                    || app.projects.incomplete
+                    || app.projects.scanning()
+                    || app.projects.readonly
+                {
                     pins.push_str("\nWarning: Some paths could not be checked.");
                 }
                 (
@@ -238,6 +292,35 @@ impl Dialog {
                 ),
                 "Unpin",
             ),
+            Modal::Paths if app.page == Page::Projects => {
+                let p = app.projects.subject.as_ref().unwrap();
+                let pin = p
+                    .pin
+                    .as_ref()
+                    .map(|(dir, _)| dir.join(".godot-version").display().to_string())
+                    .unwrap_or_else(|| "None".into());
+                let mut info = format!(
+                    "{}\n{}\n\nVersion file\n{pin}",
+                    p.meta.name,
+                    p.path.display()
+                );
+                if let Some(e) = &p.error {
+                    info.push_str(&format!("\n{e}"))
+                }
+                if let Some(id) = p.engine(app.global.as_deref()) {
+                    let (binary, tpl) = app
+                        .entry(id)
+                        .and_then(|e| e.build.as_ref())
+                        .map(|b| (b.binary.clone(), b.templates.clone()))
+                        .unwrap_or_else(|| (app.paths.versions().join(id), app.paths.folder(id)));
+                    info.push_str(&format!(
+                        "\n\nEditor · {id}\n{}\n\nTemplates\n{}",
+                        binary.display(),
+                        tpl.display()
+                    ))
+                }
+                ("Full paths", info, "Close")
+            }
             Modal::Paths => {
                 if let Some(problem) = app.entry(id).and_then(|e| e.problem.as_ref()) {
                     return (
@@ -283,40 +366,161 @@ impl Dialog {
                 )
             }
             Modal::Download => {
-                let Some(p) = &app.preview else {
+                if app.preview.is_none() {
                     return (
                         "Download",
-                        "Checking archive size and available space…".into(),
+                        "Checking release assets, cache and available space…".into(),
                         "",
                     );
-                };
-                let note = if p.templates {
-                    format!(
-                        "Templates: {}. Install if missing. Adopt only an exact match. Existing files stay unchanged.",
-                        app.templates(&p.id).label()
-                    )
-                } else {
-                    "Extracted files need additional space.".into()
-                };
-                let title = if p.templates {
-                    "Download export templates"
-                } else {
-                    "Download editor"
-                };
+                }
                 (
-                    title,
-                    format!(
-                        "{}\nArchive size: {} ({} bytes)\n\nCache space available: {}\n{}\n\nDestination space available: {}\n{}\n\n{note}",
-                        p.id,
-                        size(p.bytes),
-                        p.bytes,
-                        size(p.cache_free),
-                        app.paths.downloads().display(),
-                        size(p.target_free),
-                        p.target.display()
-                    ),
-                    "Download",
+                    if app.setup.is_some() {
+                        "Install project requirements"
+                    } else if app.install_editor {
+                        "Install Godot"
+                    } else {
+                        "Install components"
+                    },
+                    String::new(),
+                    if app.pending_confirmation() {
+                        ""
+                    } else if app.downloads.busy() {
+                        "Add to queue"
+                    } else {
+                        "Install"
+                    },
                 )
+            }
+            Modal::Downloads => ("Downloads", String::new(), "Close"),
+            Modal::Discovery => ("Project discovery", String::new(), "Back"),
+            Modal::Dependencies => (
+                "Projects using this editor",
+                String::new(),
+                if app.projects.dependencies(id).is_empty() {
+                    ""
+                } else {
+                    "Go to project"
+                },
+            ),
+            Modal::Root => ("Add project directory", String::new(), "Add"),
+            Modal::ProjectPath => (
+                if app.projects.locating {
+                    "Locate project"
+                } else {
+                    "Register project"
+                },
+                String::new(),
+                if app.projects.detected.is_some() {
+                    if app.projects.locating {
+                        "Update location"
+                    } else {
+                        "Register"
+                    }
+                } else {
+                    "Check path"
+                },
+            ),
+            Modal::ChoosePin => ("Change project engine", String::new(), "Select"),
+            Modal::OpenWith => ("Open with · once", String::new(), "Open"),
+            Modal::Quit => (
+                "Downloads in progress",
+                format!(
+                    "{} active · {} queued\n\nQuitting cancels unfinished operations and pending launches.\nRunning editors will stay open.",
+                    usize::from(
+                        app.downloads
+                            .current()
+                            .is_some_and(|i| i.state == crate::app::downloads::State::Active)
+                    ),
+                    app.downloads.queued()
+                ),
+                "Cancel downloads and quit",
+            ),
+            Modal::CancelDownload => {
+                let Some(i) = app.downloads.selected() else {
+                    return ("Download finished", String::new(), "");
+                };
+                let mut text = format!("Cancel {} · {}?", i.id, i.component());
+                if app.downloads.dependent(i.key) {
+                    text.push_str("\nMatching queued templates will also be cancelled.")
+                }
+                for p in app.downloads.consumers(i.key) {
+                    text.push_str(&format!(
+                        "\nCancel launch · {}\n{}",
+                        p.meta.name,
+                        p.path.display()
+                    ))
+                }
+                ("Cancel download", text, "Cancel download")
+            }
+            Modal::Forget
+            | Modal::ProjectPin
+            | Modal::ProjectUnpin
+            | Modal::OpenWarning
+            | Modal::OverrideWarning => {
+                let p = app.projects.subject.as_ref().unwrap();
+                let name = &p.meta.name;
+                let path = p.path.join(".godot-version");
+                let src = p.source(app.global.as_deref());
+                let current = p.engine(app.global.as_deref()).unwrap_or("None");
+                let new = app.projects.engine.as_deref().unwrap_or("None");
+                let warning = app.compatibility(p, new).unwrap_or_default();
+                match self.kind {
+                    Modal::Forget => (
+                        "Forget project",
+                        format!(
+                            "{name}\n{}\n\nRemove from GDVM and prevent automatic rediscovery. Project files, pins and Godot registrations stay unchanged. Register manually to restore.",
+                            p.path.display()
+                        ),
+                        "Forget",
+                    ),
+                    Modal::ProjectPin => (
+                        "Change project pin",
+                        format!(
+                            "{name}\n{src} · {current} → {new}\n\nWrite {}\n{}\n{warning}",
+                            path.display(),
+                            if p.pin.is_some() && !p.owns_pin() {
+                                "Overrides the inherited pin. Parent stays unchanged."
+                            } else {
+                                "Only this project's pin changes."
+                            }
+                        ),
+                        "Write pin",
+                    ),
+                    Modal::ProjectUnpin => {
+                        let fallback = p
+                            .parent
+                            .as_ref()
+                            .map(|(dir, id)| {
+                                format!("Inherited pin · {id}\nFrom {}", dir.display())
+                            })
+                            .or_else(|| {
+                                p.parent_error
+                                    .as_ref()
+                                    .map(|e| format!("Cannot resolve inherited pin · {e}"))
+                            })
+                            .or_else(|| {
+                                app.global
+                                    .as_ref()
+                                    .map(|id| format!("Global default · {id}"))
+                            })
+                            .unwrap_or_else(|| "No configured engine".into());
+                        (
+                            "Unpin project",
+                            format!(
+                                "{name} · {current}\nRemove {}\n\nAfter removal · {fallback}",
+                                path.display()
+                            ),
+                            "Unpin",
+                        )
+                    }
+                    _ => (
+                        "Compatibility warning",
+                        format!(
+                            "{name}\n{warning}\n\nOpen once with {new}? Version pins will stay unchanged."
+                        ),
+                        "Open anyway",
+                    ),
+                }
             }
         }
     }
@@ -324,6 +528,8 @@ impl Dialog {
     pub fn area(&self, area: Rect) -> Rect {
         let height = match self.kind {
             Modal::Help => 20,
+            Modal::Downloads | Modal::Download => 21,
+            Modal::Quit => 11,
             Modal::Register => 15,
             Modal::Filter => 9,
             Modal::Clear | Modal::Conflict | Modal::Pin | Modal::Unpin => 13,
@@ -364,6 +570,7 @@ impl Component<App, Msg> for Dialog {
         let block = ui
             .panel(title, true)
             .padding(Padding::symmetric(2, 1))
+            .fg(ui.controls.foreground)
             .bg(ui.controls.surface);
         let area = ctx.area();
         let inner = block.inner(area);
@@ -373,10 +580,24 @@ impl Component<App, Msg> for Dialog {
             Layout::vertical([Min(0), Length(1), Length(1)]).areas(inner);
         let fields: &[&'static str] = match self.kind {
             Modal::Register => &REGISTER_FIELDS,
+            Modal::Filter if ctx.state().page == Page::Projects => &["Name or path"],
             Modal::Filter => &["Filter by version"],
+            Modal::Root => &["Directory"],
+            Modal::ProjectPath => &["Project path"],
             _ => &[],
         };
-        if fields.is_empty() {
+        if matches!(
+            self.kind,
+            Modal::Downloads
+                | Modal::Discovery
+                | Modal::ChoosePin
+                | Modal::OpenWith
+                | Modal::Dependencies
+        ) {
+            self.max_scroll = management::list(ctx, self.kind, content);
+        } else if self.kind == Modal::Download && ctx.state().preview.is_some() {
+            management::install(ctx, content)
+        } else if fields.is_empty() {
             let lines = super::wrap_lines(&description, content.width as usize);
             let max = lines.len().saturating_sub(content.height as usize) as u16;
             self.max_scroll = max;
@@ -404,6 +625,46 @@ impl Component<App, Msg> for Dialog {
                 field(ctx, title, input, &app.inputs[i], error, rows[i]);
             }
         }
+        if self.kind == Modal::ProjectPath {
+            let [_, details] = Layout::vertical([Length(3), Min(0)]).areas(content);
+            let app = ctx.state();
+            let text = if let Some(p) = &app.projects.detected {
+                let existing = app
+                    .projects
+                    .registry
+                    .projects
+                    .iter()
+                    .any(|r| crate::core::projects::same(&r.path, &p.path));
+                format!(
+                    "Detected project\n{}\nFeatures · {} {}\n{} · {}\n{}\n{}",
+                    p.meta.name,
+                    p.meta.hint.as_deref().unwrap_or("Unknown"),
+                    if p.meta.mono { ".NET" } else { "" },
+                    p.source(app.global.as_deref()),
+                    p.engine(app.global.as_deref()).unwrap_or("None"),
+                    p.path.display(),
+                    if existing && app.projects.locating {
+                        "Already registered · update will forget the missing entry"
+                    } else if existing {
+                        "Already registered · confirm to select it"
+                    } else {
+                        ""
+                    }
+                )
+            } else {
+                "Enter a project directory or the path to project.godot.".into()
+            };
+            ctx.paint_widget(
+                Paragraph::new(text)
+                    .fg(ui.controls.foreground)
+                    .wrap(ratatui::widgets::Wrap { trim: false }),
+                details,
+            )
+        }
+        if matches!(self.kind, Modal::Downloads | Modal::Discovery) {
+            dialog_button(ctx, "close", submit, 'x', buttons);
+            return;
+        }
         if matches!(self.kind, Modal::Help | Modal::Paths) {
             dialog_button(ctx, "close", "Close", 'x', buttons);
             return;
@@ -412,9 +673,23 @@ impl Component<App, Msg> for Dialog {
             ctx.paint_widget(Paragraph::new("Checking custom files…").centered(), buttons);
             return;
         }
+        if self.kind == Modal::Quit {
+            let [stay, quit] = Layout::horizontal([Fill(1); 2]).areas(buttons);
+            dialog_button(ctx, "cancel", "Continue downloading", 's', stay);
+            dialog_button(ctx, "submit", submit, 'd', quit);
+            return;
+        }
         let [_, accept, _, cancel] =
             Layout::horizontal([Min(0), Length(34), Length(2), Length(16)]).areas(buttons);
-        let key = if matches!(self.kind, Modal::Clear | Modal::Delete | Modal::Unpin) {
+        let key = if matches!(
+            self.kind,
+            Modal::Clear
+                | Modal::Delete
+                | Modal::Unpin
+                | Modal::Forget
+                | Modal::ProjectUnpin
+                | Modal::CancelDownload
+        ) {
             'd'
         } else {
             's'
@@ -429,6 +704,12 @@ impl Component<App, Msg> for Dialog {
         let Event::Key(key) = event else {
             return EventResult::Ignored;
         };
+        if self.kind == Modal::Help && key.code == KeyCode::Char('D') {
+            return EventResult::Emit(Msg::DialogAction('D'));
+        }
+        if let Some(msg) = management::navigate(self.kind, key.code, app, self.max_scroll) {
+            return EventResult::Emit(msg);
+        }
         match key.code {
             KeyCode::Up => EventResult::Emit(Msg::ScrollDialog(
                 app.dialog_scroll.min(self.max_scroll).saturating_sub(1),

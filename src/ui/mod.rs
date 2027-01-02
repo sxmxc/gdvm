@@ -1,5 +1,7 @@
 mod builds;
 mod dialog;
+mod management;
+mod projects;
 mod theme;
 use crate::core::paths::ThemeChoice;
 use crate::{
@@ -259,7 +261,21 @@ fn settings(ctx: &mut Surface<'_>, app: &App, area: Rect) {
         Length(1),
     ])
     .areas(inner);
-    let [channel, theme] = Layout::horizontal([Fill(1); 2]).spacing(2).areas(options);
+    let compact = options.width < 90;
+    let [channel, theme, discovery] =
+        Layout::horizontal([Length(33), Min(18), Length(if compact { 15 } else { 22 })])
+            .areas(options);
+    action(
+        ctx,
+        'j',
+        if compact {
+            "[j] Discovery"
+        } else {
+            "[j] Project discovery"
+        },
+        discovery,
+        false,
+    );
     let channel = marker(ctx, "channel", channel);
     let theme = marker(ctx, "theme", theme);
     ctx.component(
@@ -343,7 +359,13 @@ fn settings(ctx: &mut Surface<'_>, app: &App, area: Rect) {
     let busy = app.progress.is_some();
     action(ctx, 's', "[s] Save", save, busy);
     action(ctx, 'd', "[d] Discard changes", discard, !dirty);
-    action(ctx, 'c', "[c] Clear cache", clear, busy);
+    action(
+        ctx,
+        'c',
+        "[c] Clear cache",
+        clear,
+        busy || app.downloads.busy(),
+    );
 }
 
 fn header(f: &mut Frame, app: &App, area: Rect) {
@@ -408,7 +430,15 @@ fn header(f: &mut Frame, app: &App, area: Rect) {
             ]),
             project,
         );
-        if missing && (app.broken_pin() || app.page == Page::Settings || app.log_offset.is_some()) {
+        if missing && app.page == Page::Projects {
+            f.render_widget(
+                Paragraph::new("See Installed for current directory pin recovery")
+                    .fg(ui.controls.warning),
+                warning,
+            )
+        } else if missing
+            && (app.broken_pin() || app.page == Page::Settings || app.log_offset.is_some())
+        {
             let recovery = app.pin_message();
             f.render_widget(Paragraph::new(recovery).fg(ui.controls.warning), warning);
         }
@@ -541,6 +571,33 @@ fn browser(ctx: &mut Surface<'_>, app: &App, area: Rect, ids: &[&str]) {
     inspector(ctx, app, id, inner);
 }
 
+fn inspector_paths(ctx: &mut Surface<'_>, app: &App, id: &str, paths: Rect) {
+    if app.page == Page::Installed {
+        let [location, deps] = Layout::horizontal([Length(15), Min(0)]).areas(paths);
+        action(ctx, 'P', "[P] Full paths", location, false);
+        let count = app.projects.dependencies(id).len();
+        let suffix = if app.projects.scanning() || app.projects.incomplete || app.projects.readonly
+        {
+            "+"
+        } else {
+            ""
+        };
+        let label = if deps.width >= 25 {
+            "Pinned projects"
+        } else {
+            "Pinned"
+        };
+        action(
+            ctx,
+            'j',
+            &format!("[j] {label} {count}{suffix}"),
+            deps,
+            false,
+        );
+    } else {
+        action(ctx, 'P', "[P] Full paths", paths, false);
+    }
+}
 fn inspector(ctx: &mut Surface<'_>, app: &App, id: &str, area: Rect) {
     let ui = Theme::new(app.theme());
     let entry = app.entry(id);
@@ -554,7 +611,7 @@ fn inspector(ctx: &mut Surface<'_>, app: &App, id: &str, area: Rect) {
                 .wrap(Wrap { trim: false }),
             details,
         );
-        action(ctx, 'P', "[P] Full paths", paths, false);
+        inspector_paths(ctx, app, id, paths);
         if app.page == Page::Installed {
             action(
                 ctx,
@@ -600,7 +657,10 @@ fn inspector(ctx: &mut Surface<'_>, app: &App, id: &str, area: Rect) {
         crate::core::templates::TemplateStatus::Installed
             | crate::core::templates::TemplateStatus::Custom
     );
-    let export = if build.is_some() {
+    let progress = app.downloads.find(id, true).map(|i| i.status());
+    let export = if let Some(text) = &progress {
+        text.as_str()
+    } else if build.is_some() {
         status.label()
     } else {
         "Not checked"
@@ -618,7 +678,7 @@ fn inspector(ctx: &mut Surface<'_>, app: &App, id: &str, area: Rect) {
         ]),
         Line::from(vec![
             "Export templates: ".fg(ui.controls.muted_foreground),
-            export.fg(if installed {
+            export.to_owned().fg(if installed {
                 ui.success
             } else {
                 ui.controls.warning
@@ -627,6 +687,7 @@ fn inspector(ctx: &mut Surface<'_>, app: &App, id: &str, area: Rect) {
     ];
     let busy = app.progress.is_some();
     let stage = app.stage(id);
+    let pending = app.downloads.using(id);
     let fallback = build.is_some() && app.missing_pin();
     let show_templates = build.is_some_and(|b| !b.custom);
     let extra = if stage.is_some() || build.is_none() {
@@ -681,7 +742,7 @@ fn inspector(ctx: &mut Surface<'_>, app: &App, id: &str, area: Rect) {
         meta.push(Line::raw("Custom templates are local."));
     }
     ctx.paint_widget(Paragraph::new(meta), details);
-    action(ctx, 'P', "[P] Full paths", paths, false);
+    inspector_paths(ctx, app, id, paths);
     ctx.paint_widget(
         Paragraph::new("─".repeat(divider.width as usize)).fg(ui.controls.border),
         divider,
@@ -709,7 +770,15 @@ fn inspector(ctx: &mut Surface<'_>, app: &App, id: &str, area: Rect) {
         let [download, select, manage] =
             Layout::vertical([Length(u16::from(show_templates)), Length(1), Length(1)])
                 .areas(others);
-        if show_templates {
+        if let Some(i) = app.downloads.find(id, true) {
+            action(
+                ctx,
+                'D',
+                &format!("[D] Templates · {}", i.status()),
+                download,
+                false,
+            )
+        } else if show_templates {
             action(
                 ctx,
                 't',
@@ -726,7 +795,7 @@ fn inspector(ctx: &mut Surface<'_>, app: &App, id: &str, area: Rect) {
         let [verify, remove] = Layout::horizontal([Fill(1); 2]).areas(manage);
         action(ctx, 'g', "[g] Default", default, busy);
         action(ctx, 'l', "[l] Pin here", pin, busy);
-        action(ctx, 'v', "[v] Verify", verify, busy);
+        action(ctx, 'v', "[v] Verify", verify, busy || pending);
         action(
             ctx,
             'd',
@@ -736,8 +805,14 @@ fn inspector(ctx: &mut Surface<'_>, app: &App, id: &str, area: Rect) {
                 "[d] Delete"
             },
             remove,
-            busy,
+            busy || pending,
         );
+    } else if let Some(i) = app.downloads.find(id, false) {
+        let [view, add] = Layout::horizontal([Fill(1); 2]).areas(primary);
+        action(ctx, 'D', &format!("[D] {}", i.stage()), view, false);
+        if i.pending() {
+            action(ctx, 'i', "[i] Add templates", add, false)
+        }
     } else {
         action(ctx, 'i', "[Enter/i] Install", primary, busy);
     }
@@ -747,6 +822,16 @@ fn footer(f: &mut Frame, app: &App, area: Rect) {
     let ui = Theme::new(app.theme());
     let busy = app.progress.is_some();
     let hints = match app.modal {
+        Some(Modal::Downloads) => "[↑↓] Select   [PgUp/PgDn] Details   [Esc] Close".into(),
+        Some(Modal::Discovery) => {
+            "[Space] Toggle   [↑↓] Directory   [Tab] Focus   [Esc] Back".into()
+        }
+        Some(Modal::ChoosePin | Modal::OpenWith | Modal::Dependencies) => {
+            "[↑↓] Select   [Enter] Choose   [Esc] Cancel".into()
+        }
+        Some(Modal::Download) if app.preview.is_some() => {
+            "[Tab] Focus   [Space] Toggle   [y] Confirm   [Esc] Cancel".into()
+        }
         Some(Modal::Help | Modal::Paths) => "[↑↓] Scroll   [Esc] Close".to_owned(),
         Some(_) if app.pending_confirmation() => "[Esc] Cancel".into(),
         Some(Modal::Register) if busy => "Checking registration…".into(),
@@ -763,10 +848,10 @@ fn footer(f: &mut Frame, app: &App, area: Rect) {
             if app.log_offset.is_some() {
                 keys.extend(["[↑↓] Scroll", "[Esc] Back"]);
             } else {
-                if app.page == Page::Installed {
+                if matches!(app.page, Page::Installed | Page::Projects) {
                     keys.push("[r] Register");
                 }
-                if app.page != Page::Settings && app.can_unpin() {
+                if matches!(app.page, Page::Installed | Page::Available) && app.can_unpin() {
                     keys.push("[u] Unpin");
                 }
                 if !busy {
@@ -781,7 +866,10 @@ fn footer(f: &mut Frame, app: &App, area: Rect) {
                 } else {
                     keys.push("[Tab] View");
                 }
-                if !busy && !app.can_unpin() {
+                if !busy {
+                    keys.push("[D] Downloads");
+                }
+                if !busy && !app.can_unpin() && area.width >= 100 {
                     keys.push("[a] Activity");
                 }
                 keys.push("[?] Help");
@@ -791,6 +879,9 @@ fn footer(f: &mut Frame, app: &App, area: Rect) {
             } else {
                 "[q] Quit"
             });
+            if area.width < 100 {
+                keys.retain(|s| !matches!(*s, "[↑↓] Select" | "[↑↓] Fields"))
+            }
             keys.join("  ")
         }
     };
@@ -847,14 +938,15 @@ pub fn render(
             .bg(ui.controls.background),
         area,
     );
-    let loading = matches!(app.progress, Some(Progress::Releases));
-    let log_height = if app.progress.is_some() && !loading {
+    let loading = app.catalog_loading || matches!(app.progress, Some(Progress::Releases));
+    let log_height = if app.progress.is_some() && !matches!(app.progress, Some(Progress::Releases))
+    {
         4
     } else {
         0
     };
     let header_height = 1 + u16::from(app.local.is_some()) + u16::from(app.missing_pin());
-    let [head, nav, banner, body, log, notice, foot] = Layout::vertical([
+    let [head, nav, banner, body, log, notice, queue, foot] = Layout::vertical([
         Length(header_height),
         Length(1),
         Length(u16::from(
@@ -863,6 +955,7 @@ pub fn render(
         Min(0),
         Length(log_height),
         Length(1),
+        Length(u16::from(app.downloads.busy())),
         Length(1),
     ])
     .areas(area);
@@ -879,6 +972,7 @@ pub fn render(
     let tabs = [
         (Page::Installed, format!("Installed ({})", app.builds.len())),
         (Page::Available, format!("Available Releases{count}")),
+        (Page::Projects, "Projects".to_owned()),
         (Page::Settings, "Settings".to_owned()),
     ]
     .map(|(page, label)| {
@@ -899,7 +993,11 @@ pub fn render(
     }
     status(f, app, notice, banner);
     runtime.render(f, area, app, &ui.controls, |ctx| {
+        if let Some(item) = app.downloads.current() {
+            management::progress(ctx, item, queue)
+        }
         if app.missing_pin()
+            && app.page != Page::Projects
             && !app.broken_pin()
             && app.page != Page::Settings
             && app.log_offset.is_none()
@@ -943,6 +1041,8 @@ pub fn render(
         if app.log_offset.is_none() {
             if app.page == Page::Settings {
                 settings(ctx, app, body)
+            } else if app.page == Page::Projects {
+                projects::browser(ctx, app, body)
             } else {
                 browser(ctx, app, body, &ids)
             }

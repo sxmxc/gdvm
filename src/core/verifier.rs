@@ -25,12 +25,21 @@ pub fn file(path: &Path) -> Result<String> {
 }
 
 pub fn hash_file(path: &Path, progress: &mut impl FnMut(&Path, u64, u64)) -> Result<String> {
+    hash_checked(path, progress, || Ok(()))
+}
+
+pub fn hash_checked(
+    path: &Path,
+    progress: &mut impl FnMut(&Path, u64, u64),
+    check: impl Fn() -> Result<()>,
+) -> Result<String> {
     let mut hash = Sha512::new();
     let file = fs::File::open(path).with_context(|| format!("Opening {}", path.display()))?;
     let total = file.metadata()?.len();
     let mut done = 0;
     let mut reader = io::BufReader::with_capacity(256 * 1024, file);
     loop {
+        check()?;
         let chunk = reader.fill_buf()?;
         if chunk.is_empty() {
             break;

@@ -2,6 +2,7 @@ use crate::core::{
     github,
     installer::{self, Progress},
     paths::{Paths, PinReferences, free_space},
+    projects::{Project, expand},
     verifier,
 };
 use anyhow::{Context, Result};
@@ -22,16 +23,29 @@ pub(super) enum Job {
     Preview {
         id: String,
         templates: bool,
+        cancel: installer::Cancel,
     },
     InspectRemoval {
         id: String,
         cancelled: Arc<AtomicBool>,
+        known: Vec<PathBuf>,
+        incomplete: bool,
     },
     Unpin,
     Clear,
     Launch(String),
-    Engine(String),
-    Templates(String),
+    InspectProject(String),
+    InspectRoot(String),
+    OpenProject {
+        project: Box<Project>,
+        id: String,
+        temporary: bool,
+    },
+    ProjectPin {
+        project: Box<Project>,
+        id: Option<String>,
+    },
+    Folder(PathBuf),
     Select {
         id: String,
         local: bool,
@@ -47,10 +61,14 @@ pub(super) enum Job {
 
 pub(super) enum Outcome {
     Releases(github::Catalog),
-    Preview(Preview),
+    Preview(Box<Preview>),
+    Project(Box<Project>),
+    Root(PathBuf),
+    OpenedFolder,
     Removal {
         global: Option<String>,
         references: PinReferences,
+        affected: Vec<Project>,
     },
     Pin(github::PinState),
     Changed(Box<Library>),
@@ -92,13 +110,74 @@ impl Library {
     }
 }
 
+pub struct Archive {
+    pub bytes: Option<u64>,
+    pub cached: bool,
+    pub free: Option<u64>,
+}
 pub struct Preview {
     pub id: String,
     pub templates: bool,
-    pub bytes: u64,
     pub cache_free: u64,
-    pub target: PathBuf,
-    pub target_free: u64,
+    pub template_target: PathBuf,
+    pub editor: Option<Archive>,
+    pub export: Option<Archive>,
+}
+
+impl Preview {
+    fn inspect(
+        paths: &Paths,
+        id: String,
+        templates: bool,
+        release: github::Release,
+        sums: Option<String>,
+        cancel: installer::Cancel,
+    ) -> Result<Self> {
+        cancel.check()?;
+        let template_target = if templates {
+            paths.load(&id)?.templates
+        } else {
+            paths.folder(&id)
+        };
+        let inspect = |tpl: bool, target: PathBuf| -> Result<Archive> {
+            let name = github::filename(&id, tpl)?;
+            let asset = release.metadata(&name)?;
+            let file = paths.downloads().join(&name);
+            let cached = file.is_file()
+                && sums
+                    .as_ref()
+                    .and_then(|s| verifier::checksum(s, &name).ok())
+                    .is_some_and(|expected| {
+                        verifier::hash_checked(&file, &mut |_, _, _| {}, || cancel.check())
+                            .is_ok_and(|actual| actual == expected)
+                    });
+            Ok(Archive {
+                bytes: asset.size,
+                cached,
+                free: free_space(&target).ok(),
+            })
+        };
+        let editor = if templates {
+            None
+        } else {
+            Some(inspect(false, paths.versions().join(&id))?)
+        };
+        let export = inspect(true, template_target.clone());
+        let export = if templates {
+            Some(export?)
+        } else {
+            export.ok()
+        };
+        cancel.check()?;
+        Ok(Self {
+            id,
+            templates,
+            cache_free: free_space(&paths.downloads())?,
+            editor,
+            export,
+            template_target,
+        })
+    }
 }
 
 impl Job {
@@ -112,8 +191,13 @@ impl Job {
             Self::Releases(..) => "Fetch GitHub releases".into(),
             Self::Clear => "Clear download cache".into(),
             Self::Launch(id) => format!("Launch {id}"),
-            Self::Engine(id) => format!("Install {id}"),
-            Self::Templates(id) => format!("Templates for {id}"),
+            Self::InspectProject(_) => "Check project".into(),
+            Self::InspectRoot(_) => "Check directory".into(),
+            Self::Folder(_) => "Open folder".into(),
+            Self::OpenProject { id, project, .. } => {
+                format!("Launch {} with {id}", project.meta.name)
+            }
+            Self::ProjectPin { .. } => "Change project pin".into(),
             Self::Select { id, local: true } => format!("Pin {id} in .godot-version"),
             Self::Select { id, local: false } => format!("Set global default to {id}"),
             Self::Register { id, .. } => format!("Register {id}"),
@@ -123,7 +207,7 @@ impl Job {
     }
     pub async fn run(self, paths: Paths, tx: Sender<Progress>) -> Result<Outcome> {
         let library_paths = paths.clone();
-        let templates = matches!(self, Self::Templates(_));
+
         match self {
             Self::Refresh => (),
             Self::Lookup(id) => return Ok(Outcome::Pin(github::lookup(&paths, &id).await?)),
@@ -131,43 +215,158 @@ impl Job {
             Self::Launch(id) => {
                 return Ok(Outcome::Spawned(paths.launch(&id)?));
             }
-            Self::InspectRemoval { id, cancelled } => {
+            Self::InspectRemoval {
+                id,
+                cancelled,
+                known,
+                incomplete,
+            } => {
                 return tokio::task::spawn_blocking(move || {
-                    let references = paths.references(&id, || cancelled.load(Ordering::Relaxed));
+                    let mut references =
+                        paths.references(&id, || cancelled.load(Ordering::Relaxed));
+                    references.incomplete |= incomplete;
                     let global = paths.global()?.map(|raw| paths.resolve_id(&raw));
-                    Ok(Outcome::Removal { global, references })
+                    let mut affected = vec![];
+                    for path in known {
+                        if cancelled.load(Ordering::Relaxed) {
+                            break;
+                        }
+                        let p = Project::inspect(&paths, &path);
+                        references.incomplete |= p.error.is_some();
+                        if p.pin.as_ref().is_some_and(|(_, engine)| engine == &id) {
+                            affected.push(p)
+                        }
+                    }
+                    Ok(Outcome::Removal {
+                        global,
+                        references,
+                        affected,
+                    })
                 })
                 .await?;
             }
             Self::Unpin => std::fs::remove_file(paths.cwd.join(".godot-version"))?,
-            Self::Preview { id, templates } => {
-                let target = if templates {
-                    paths.load(&id)?.templates
-                } else {
-                    paths.versions().join(&id)
-                };
+            Self::Preview {
+                id,
+                templates,
+                cancel,
+            } => {
                 let tag = id.strip_suffix("-mono").unwrap_or(&id);
-                let release = github::release(&paths, tag).await?;
-                let bytes = release
-                    .metadata(&github::filename(&id, templates)?)?
-                    .size
-                    .context("Archive size unavailable")?;
-                return Ok(Outcome::Preview(Preview {
-                    cache_free: free_space(&paths.downloads())?,
-                    target_free: free_space(&target)?,
-                    target,
-                    bytes,
-                    id,
-                    templates,
-                }));
+                let release = cancel.network(github::release(&paths, tag)).await?;
+                let mut sums = None;
+                for tpl in [templates, true] {
+                    let name = github::filename(&id, tpl)?;
+                    if paths.downloads().join(&name).is_file() && release.metadata(&name).is_ok() {
+                        sums = installer::checksums(&paths, &release, &name, &cancel)
+                            .await
+                            .ok();
+                        break;
+                    }
+                }
+                return tokio::task::spawn_blocking(move || {
+                    Ok(Outcome::Preview(Box::new(Preview::inspect(
+                        &paths, id, templates, release, sums, cancel,
+                    )?)))
+                })
+                .await?;
+            }
+            Self::InspectProject(text) => {
+                return tokio::task::spawn_blocking(move || {
+                    Ok(Outcome::Project(Box::new(Project::validate(
+                        &paths, &text,
+                    )?)))
+                })
+                .await?;
+            }
+            Self::InspectRoot(text) => {
+                return tokio::task::spawn_blocking(move || {
+                    let dir = expand(&paths, &text)?;
+                    anyhow::ensure!(dir.is_dir(), "Choose a directory");
+                    Ok(Outcome::Root(dir))
+                })
+                .await?;
+            }
+            Self::Folder(path) => {
+                return tokio::task::spawn_blocking(move || {
+                    anyhow::ensure!(path.is_dir(), "Project directory missing");
+                    let program = if cfg!(windows) {
+                        "explorer.exe"
+                    } else if cfg!(target_os = "macos") {
+                        "open"
+                    } else {
+                        "xdg-open"
+                    };
+                    let status = std::process::Command::new(program)
+                        .arg(path)
+                        .stdin(std::process::Stdio::null())
+                        .stdout(std::process::Stdio::null())
+                        .stderr(std::process::Stdio::null())
+                        .status()
+                        .context("Cannot open file manager")?;
+                    anyhow::ensure!(
+                        status.success() || cfg!(windows),
+                        "File manager unavailable"
+                    );
+                    Ok(Outcome::OpenedFolder)
+                })
+                .await?;
+            }
+            Self::OpenProject {
+                project,
+                id,
+                temporary,
+            } => {
+                return tokio::task::spawn_blocking(move || {
+                    let actual = Project::inspect(&paths, &project.path);
+                    let global = paths.global()?.map(|g| paths.resolve_id(&g));
+                    anyhow::ensure!(
+                        actual.error.is_none()
+                            && actual.path.canonicalize()? == project.path
+                            && actual.meta.name == project.meta.name,
+                        "Launch cancelled. Project unavailable or moved."
+                    );
+                    anyhow::ensure!(
+                        temporary
+                            || (actual.pin == project.pin
+                                && actual.engine(global.as_deref()) == Some(&id)),
+                        "Launch cancelled. Project requirement changed."
+                    );
+                    anyhow::ensure!(
+                        actual.meta.warning(&id, false) == project.meta.warning(&id, false),
+                        "Launch cancelled. Compatibility changed."
+                    );
+                    Ok(Outcome::Spawned(paths.launch_at(&id, Some(&actual.path))?))
+                })
+                .await?;
+            }
+            Self::ProjectPin { project, id } => {
+                tokio::task::spawn_blocking(move || -> Result<()> {
+                    let mut paths = paths;
+                    let actual = Project::inspect(&paths, &project.path);
+                    anyhow::ensure!(
+                        actual.error.is_none()
+                            && actual.path.canonicalize()? == project.path
+                            && actual.pin == project.pin
+                            && actual.parent == project.parent,
+                        "Project or pin changed. Refresh and retry."
+                    );
+                    paths.cwd = actual.path.clone();
+                    let file = paths.cwd.join(".godot-version");
+                    anyhow::ensure!(!file.is_symlink(), "Refusing to modify a linked pin");
+                    if let Some(id) = id {
+                        paths.select(&id, true)
+                    } else {
+                        anyhow::ensure!(actual.owns_pin(), "Inherited pins cannot be removed here");
+                        std::fs::remove_file(file)?;
+                        Ok(())
+                    }
+                })
+                .await??
             }
             Self::Releases(channel, force) => {
                 return Ok(Outcome::Releases(
                     github::available(&paths, channel, force).await?,
                 ));
-            }
-            Self::Engine(id) | Self::Templates(id) => {
-                installer::install(paths, id, templates, tx).await?
             }
             Self::Select { id, local } => paths.select(&id, local)?,
             Self::Register {
@@ -175,16 +374,14 @@ impl Job {
                 binary,
                 templates,
             } => {
-                let _ = tx.send(Progress::Stage("Hashing custom files")).await;
+                let _ = tx.try_send(Progress::Stage("Hashing custom files"));
                 tokio::task::spawn_blocking(move || {
                     paths.register(&id, &binary, templates.as_deref())
                 })
                 .await??;
             }
             Self::Verify(id) => {
-                let _ = tx
-                    .send(Progress::Stage("Checking archives and installed files"))
-                    .await;
+                let _ = tx.try_send(Progress::Stage("Checking archives and installed files"));
                 tokio::task::spawn_blocking(move || {
                     verifier::verify(&paths, &paths.load(&id)?, installer::hash_progress(&tx))
                 })

@@ -66,6 +66,7 @@ impl ThemeChoice {
 #[derive(Default, Clone, Deserialize, Serialize)]
 #[serde(default)]
 pub struct Settings {
+    pub discovery: super::projects::Preferences,
     pub godot_command: Option<super::command::Installation>,
     pub versions_dir: Option<PathBuf>,
     pub cache_dir: Option<PathBuf>,
@@ -344,7 +345,11 @@ impl Paths {
                     continue;
                 };
                 if kind.is_dir() {
-                    stack.push(entry.path());
+                    match super::projects::linked(&entry) {
+                        Ok(false) => stack.push(entry.path()),
+                        Err(_) => unreadable = true,
+                        _ => (),
+                    }
                 } else if entry.file_name() == ".godot-version" {
                     if entry.path().is_file() {
                         check(entry.path());

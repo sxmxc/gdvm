@@ -23,6 +23,27 @@ cargo build --release
 
 The Rust tests use temporary libraries, local archives, Ratatui's test backend and a loopback HTTP server. The catalog and pin tests require permission to bind to `127.0.0.1` and run without a GitHub account or live API. On Unix, run `python3 tests/launch_smoke.py target/release/gdvm` with Python 3.11 or later to exercise the terminal, editor startup and continued stderr output after gdvm exits. The smoke test creates its own home directory and project.
 
+Run `just check`, `just test` and `git diff --check` as well. For a Windows GNU check, install the Rust target and MinGW-w64 C toolchain, then run `cargo check --target x86_64-pc-windows-gnu --all-targets`.
+
+### Projects and downloads
+
+On Linux x86-64 with Python 3.11+, tmux and loopback access, run the real terminal workflows in a temporary home.
+
+```sh
+cargo build
+python3 tests/launch_smoke.py target/debug/gdvm
+python3 tests/projects_smoke.py target/debug/gdvm
+python3 tests/launch_smoke.py target/release/gdvm
+python3 tests/projects_smoke.py target/release/gdvm target/frames
+```
+
+The optional output directory receives plain and ANSI tmux captures. The fixture serves local ZIP and TPZ files, records each mock editor’s working directory and checks shared installs, pin changes, forgetting, retry, interrupted transfers and restart. Keep captures isolated from personal settings. The [terminal review](screenshots/workflows.md) uses these frames.
+
+- `src/app/downloads.rs` owns session operations and launch consumers. Wait for the installer worker to return before releasing its slot. Cancellation checks stop before the publication or rollback section. Progress messages must never block cleanup.
+- `src/core/projects.rs` reads a limited subset of Godot Variant text. It recognizes path sections in [Godot 4](https://github.com/godotengine/godot/blob/4.0-stable/editor/project_manager.cpp) and string values under `projects/` in [Godot 3](https://github.com/godotengine/godot/blob/3.x/editor/project_manager.cpp). Portable discovery follows [editor paths](https://github.com/godotengine/godot/blob/4.5/editor/file_system/editor_paths.cpp) for known binaries. No scripts or plugins run during discovery.
+- `[discovery]` in `config.toml` stores `godot`, `remember`, `startup` and `roots`. Schema 1 of `projects.toml` records canonical paths with `manual`, `godot` and `roots` provenance plus a separate `excluded` list. Display metadata and pins are read from disk. A superseded scan cannot publish its snapshot.
+- Test native Windows file locking, UNC and junction behavior and macOS app bundles separately. Cross-compilation checks types and conditional compilation only.
+
 ### Reliability checks
 
 - Installed and Available Releases share the comparator in `src/core/version.rs`. Tag syntax determines ordering. A matching platform and edition asset establishes download availability.

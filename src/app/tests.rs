@@ -158,7 +158,7 @@ fn edition_and_text_filters_combine() -> Result<()> {
     app.update(Msg::Accept);
     assert_eq!(app.ids(), ["4.5-stable-mono"]);
     assert!(
-        matches!(app.key(KeyCode::Char('i')),Some(Job::Preview{id,templates:false}) if id=="4.5-stable-mono")
+        matches!(app.key(KeyCode::Char('i')),Some(Job::Preview{id,templates:false,..}) if id=="4.5-stable-mono")
     );
     app.update(Msg::Close);
     app.key(KeyCode::Esc);
@@ -311,13 +311,15 @@ fn launch_uses_selection_without_changing_preferences() -> Result<()> {
     app.releases = vec!["new".into(), "pinned".into()];
     app.update(Msg::Tab(Page::Available));
     assert!(
-        matches!(app.key(KeyCode::Enter), Some(Job::Preview{id,templates:false}) if id == "new")
+        matches!(app.key(KeyCode::Enter), Some(Job::Preview{id,templates:false,..}) if id == "new")
     );
     app.update(Msg::Close);
     app.update(Msg::Move(1, 0));
     assert!(matches!(app.key(KeyCode::Enter), Some(Job::Launch(id)) if id == "pinned"));
     app.update(Msg::Tab(Page::Installed));
-    assert_eq!(app.selected(), Some("pinned"));
+    // Startup prefers the pin. Returning to a tab restores its own selection.
+    assert_eq!(app.selected(), Some("alternate"));
+    assert_eq!(app.local.as_deref(), Some("pinned"));
     paths.register("4.4-stable", &binary, None)?;
     std::fs::write(paths.cwd.join(".godot-version"), "4.4")?;
     assert_eq!(App::new(paths.clone()).selected(), Some("4.4-stable"));
@@ -847,9 +849,9 @@ async fn downloads_preview_space_and_busy_stages_replace_actions() -> Result<()>
         run_job(&mut app, preview).await;
         let screen = compact(&app);
         for text in [
-            "Archive size: 1.5 MiB",
+            "Total download           1.5 MiB",
             "Cache space available",
-            "Destination space available",
+            " free",
             "▶ [ Cancel ]",
         ] {
             assert!(screen.contains(text), "{text}\n{screen}");
@@ -858,22 +860,22 @@ async fn downloads_preview_space_and_busy_stages_replace_actions() -> Result<()>
             assert!(screen.contains("Adopt only an exact match"));
         }
         assert!(!app.paths.downloads().exists());
-        let job = app.update(Msg::Accept).unwrap();
-        app.begin(&job);
+        app.update(Msg::Accept);
+        assert!(app.downloads.using(id));
+        let item = app.downloads.items.last_mut().unwrap();
+        item.state = downloads::State::Active;
         for (phase, label) in [
-            (Progress::Bytes(10, Some(20)), "Downloading…"),
-            (Progress::Extract(10, 20), "Extracting…"),
-            (Progress::Hash("editor".into(), 10, 20), "Verifying…"),
+            (Progress::Bytes(10, Some(20)), "Downloading"),
+            (Progress::Extract(10, 20), "Extracting"),
+            (Progress::Hash("editor".into(), 10, 20), "Verifying"),
         ] {
-            app.progress = Some(phase);
+            app.downloads.items.last_mut().unwrap().progress = Some(phase);
             let screen = compact(&app);
-            assert_eq!(screen.matches(label).count(), 2, "{screen}");
-            assert!(screen.contains("[q] Quit (waits for active job)"));
-            assert!(!screen.contains("[Enter/i] Install"));
-            assert!(app.key(KeyCode::Enter).is_none());
+            assert!(screen.contains(&format!("{label} 50%")), "{screen}");
+            assert!(screen.contains("[q] Quit"));
             assert!(app.key(KeyCode::Char('d')).is_none() && app.modal.is_none());
         }
-        app.finish(job, Err(anyhow::anyhow!("test")));
+        app.downloads.items.clear();
     }
     Ok(())
 }
@@ -1219,14 +1221,15 @@ async fn pin_recovery_only_installs_a_confirmed_exact_match() -> Result<()> {
     app.finish(job, Ok(Outcome::Pin(PinState::Official)));
     assert!(compact(&app).contains("[k] Install pin"));
     let job = app.update(Msg::Action('k')).unwrap();
-    assert!(matches!(&job,Job::Preview{id:tag,templates:false} if tag==id));
+    assert!(matches!(&job,Job::Preview{id:tag,templates:false,..} if tag==id));
     assert!(app.pending_confirmation() && app.update(Msg::Accept).is_none());
     crate::core::paths::save(&paths.cache().join(format!("{id}.json")),serde_json::json!({
         "tag_name":id,"assets":[{"name":github::filename(id,false)?,"size":123,"browser_download_url":"https://example.invalid"}]
     }).to_string())?;
     run_job(&mut app, job).await;
     assert!(compact(&app).contains("▶ [ Cancel ]"));
-    assert!(matches!(app.update(Msg::Accept),Some(Job::Engine(tag)) if tag==id));
+    assert!(app.update(Msg::Accept).is_none());
+    assert!(app.downloads.using(id));
     assert_eq!(std::fs::read_to_string(pin)?, "4.4.1");
     assert!(paths.global()?.is_none() && paths.list()?.is_empty());
     Ok(())
@@ -1484,5 +1487,517 @@ fn pin_buttons_and_explicit_fallback_keep_the_original_preferences() -> Result<(
     app.refresh();
     assert_eq!(app.selected(), Some("4.4-stable"));
     assert!(app.activity[0].contains("project pin"));
+    Ok(())
+}
+
+async fn scan(app: &mut App) {
+    tokio::time::timeout(Duration::from_secs(5), async {
+        while app.projects.scanning() {
+            app.poll_projects().await;
+            tokio::task::yield_now().await;
+        }
+    })
+    .await
+    .unwrap()
+}
+
+fn project_at(paths: &Paths, name: &str, pin: &str) -> Result<PathBuf> {
+    let dir = paths.root.parent().unwrap().join("Games").join(name);
+    std::fs::create_dir_all(&dir)?;
+    std::fs::write(
+        dir.join("project.godot"),
+        format!(
+            "[application]\nconfig/name=\"{name}\"\nconfig/features=PackedStringArray(\"4.5\")"
+        ),
+    )?;
+    if !pin.is_empty() {
+        std::fs::write(dir.join(".godot-version"), pin)?
+    }
+    Ok(dir)
+}
+
+#[tokio::test]
+async fn manual_registration_override_restart_unpin_and_relocate() -> Result<()> {
+    use std::fs;
+    let (_tmp, mut paths) = fixture()?;
+    paths.settings.discovery.godot = false;
+    let dir = project_at(&paths, "Glacier Ω", "")?;
+    let parent = dir.parent().unwrap().join(".godot-version");
+    fs::write(&parent, "4.4")?;
+    managed(&paths, "4.5.1-stable")?;
+    let mut app = App::new(paths.clone());
+    app.update(Msg::Tab(Page::Projects));
+    app.key(KeyCode::Char('r'));
+    assert!(compact(&app).contains("Register project"));
+    app.inputs[0] = InputState::new(dir.join("project.godot").display().to_string());
+    let check = app.update(Msg::Accept).unwrap();
+    run_job(&mut app, check).await;
+    assert!(compact(&app).contains("Inherited pin"));
+    app.update(Msg::Accept);
+    scan(&mut app).await;
+    app.key(KeyCode::Char('l'));
+    assert!(compact(&app).contains("Change project engine"));
+    app.update(Msg::Accept);
+    assert!(compact(&app).contains("Overrides the inherited pin"));
+    let write = app.update(Msg::Accept).unwrap();
+    run_job(&mut app, write).await;
+    assert_eq!(fs::read_to_string(&parent)?, "4.4");
+    assert!(paths.local()?.is_none());
+    let mut app = App::new(paths.clone());
+    scan(&mut app).await;
+    app.update(Msg::Tab(Page::Projects));
+    assert_eq!(
+        app.selected_project().unwrap().engine(None),
+        Some("4.5.1-stable")
+    );
+    app.key(KeyCode::Char('u'));
+    assert!(compact(&app).contains("Inherited pin · 4.4-stable"));
+    let unpin = app.update(Msg::Accept).unwrap();
+    run_job(&mut app, unpin).await;
+    scan(&mut app).await;
+    assert_eq!(
+        app.selected_project().unwrap().engine(None),
+        Some("4.4-stable")
+    );
+    app.key(KeyCode::Char('u'));
+    assert!(app.modal.is_none());
+    let moved = dir.with_file_name("moved");
+    fs::rename(&dir, &moved)?;
+    app.projects.refresh(true);
+    scan(&mut app).await;
+    assert!(compact(&app).contains("Missing project"));
+    app.key(KeyCode::Enter);
+    assert!(compact(&app).contains("Locate project"));
+    app.inputs[0] = InputState::new(moved.display().to_string());
+    let check = app.update(Msg::Accept).unwrap();
+    run_job(&mut app, check).await;
+    app.update(Msg::Accept);
+    scan(&mut app).await;
+    assert_eq!(app.projects.rows.len(), 1);
+    assert_eq!(app.selected_project().unwrap().path, moved);
+    assert!(app.projects.registry.excluded(&dir));
+    Ok(())
+}
+
+#[tokio::test]
+async fn refresh_preserves_identity_and_forget_wins_over_discovery() -> Result<()> {
+    let (_tmp, mut paths) = fixture()?;
+    let dir = project_at(&paths, "Zephyr", "4.5.1")?;
+    paths.settings.discovery.godot = false;
+    paths.settings.discovery.roots = vec![dir.parent().unwrap().into()];
+    managed(&paths, "4.5.1-stable")?;
+    let mut app = App::new(paths.clone());
+    scan(&mut app).await;
+    app.update(Msg::Tab(Page::Projects));
+    project_at(&paths, "apple", "")?;
+    app.projects.refresh(true);
+    scan(&mut app).await;
+    assert_eq!(app.row, 1);
+    assert_eq!(app.selected_project().unwrap().path, dir);
+    app.update(Msg::Tab(Page::Installed));
+    let inspect = app.key(KeyCode::Char('d')).unwrap();
+    run_job(&mut app, inspect).await;
+    assert!(compact(&app).contains("Zephyr · Project pin"));
+    assert!(!compact(&app).contains("apple"));
+    let remove = app.update(Msg::Accept).unwrap();
+    run_job(&mut app, remove).await;
+    app.update(Msg::Tab(Page::Projects));
+    assert_eq!(
+        app.project_status(app.selected_project().unwrap()),
+        "Missing editor"
+    );
+    app.projects.refresh(true);
+    app.poll_projects().await;
+    app.key(KeyCode::Char('d'));
+    assert!(compact(&app).contains("Forget project"));
+    app.update(Msg::Accept);
+    scan(&mut app).await;
+    assert!(app.projects.registry.excluded(&dir));
+    let mut reopened = App::new(paths);
+    scan(&mut reopened).await;
+    assert_eq!(reopened.projects.rows.len(), 1);
+    assert_eq!(
+        std::fs::read_to_string(dir.join(".godot-version"))?,
+        "4.5.1"
+    );
+    Ok(())
+}
+
+#[cfg(unix)]
+#[tokio::test]
+async fn open_with_and_changed_requirements_do_not_rewrite_preferences() -> Result<()> {
+    use std::fs;
+    let (_tmp, mut paths) = fixture()?;
+    let dir = project_at(&paths, "Moon Bay", "4.5")?;
+    let editor = managed(&paths, "4.5-stable")?;
+    let other = managed(&paths, "4.6-stable")?;
+    for b in [&editor, &other] {
+        fs::write(&b.binary, format!("#!/bin/sh\necho {} $1 > opened", b.id))?
+    }
+    paths.settings.discovery.godot = false;
+    paths.settings.discovery.remember = false;
+    paths.cwd = dir.join("scenes");
+    fs::create_dir(&paths.cwd)?;
+    let mut app = App::new(paths.clone());
+    app.update(Msg::Tab(Page::Projects));
+    let p = app.selected_project().unwrap().clone();
+    let job = app.key(KeyCode::Enter).unwrap();
+    run_job(&mut app, job).await;
+    app.editors.pop().unwrap().wait()?;
+    assert_eq!(
+        fs::read_to_string(dir.join("opened"))?.trim(),
+        "4.5-stable --editor"
+    );
+    assert!(!paths.root.join("projects.toml").exists());
+    app.key(KeyCode::Char('w'));
+    app.update(Msg::Choice(1));
+    app.update(Msg::Accept);
+    assert!(compact(&app).contains("Compatibility warning"));
+    let job = app.update(Msg::Accept).unwrap();
+    run_job(&mut app, job).await;
+    app.editors.pop().unwrap().wait()?;
+    assert_eq!(
+        fs::read_to_string(dir.join("opened"))?.trim(),
+        "4.6-stable --editor"
+    );
+    assert_eq!(paths.local()?.as_deref(), Some("4.5"));
+    assert!(paths.global()?.is_none());
+    let stale = Job::OpenProject {
+        project: Box::new(p),
+        id: editor.id,
+        temporary: false,
+    };
+    paths.cwd = paths.root.clone();
+    fs::write(dir.join(".godot-version"), "4.6")?;
+    run_job(&mut app, stale.clone()).await;
+    assert!(app.editors.is_empty() && app.activity[0].contains("requirement changed"));
+    fs::remove_file(dir.join("project.godot"))?;
+    run_job(&mut app, stale).await;
+    assert!(app.editors.is_empty());
+    Ok(())
+}
+
+fn click(app: &mut App, runtime: &mut Ratcn<App, Msg>, text: &str) -> Result<()> {
+    use event::{MouseButton, MouseEvent, MouseEventKind};
+    let lines = render_test(app, runtime, 100);
+    let (row, line) = lines
+        .iter()
+        .enumerate()
+        .find(|(_, l)| l.contains(text))
+        .unwrap_or_else(|| panic!("{text} missing\n{}", lines.join("\n")));
+    let col = line.split_once(text).unwrap().0.chars().count() as u16;
+    for kind in [
+        MouseEventKind::Down(MouseButton::Left),
+        MouseEventKind::Up(MouseButton::Left),
+    ] {
+        render_test(app, runtime, 100);
+        let mouse = MouseEvent {
+            kind,
+            column: col + 2,
+            row: row as u16,
+            modifiers: event::KeyModifiers::NONE,
+        };
+        if let EventResult::Emit(msg) = runtime.handle_event(CtEvent::Mouse(mouse), app) {
+            app.update(msg);
+        }
+    }
+    Ok(())
+}
+
+#[tokio::test]
+async fn integrated_layout_focus_mouse_and_cancel() -> Result<()> {
+    let (_tmp, mut paths) = fixture()?;
+    let game = project_at(&paths, "Avalon", "4.5")?;
+    paths.settings.discovery.godot = false;
+    paths
+        .settings
+        .discovery
+        .roots
+        .push(game.parent().unwrap().into());
+    let id = "4.5-stable";
+    let assets = [false, true].map(|tpl| {
+        serde_json::json!({
+            "name": github::filename(id, tpl).unwrap(),
+            "size": 1048576,
+            "browser_download_url": "http://127.0.0.1/unused"
+        })
+    });
+    crate::core::paths::save(
+        &paths.cache().join(format!("{id}.json")),
+        serde_json::json!({"tag_name":id,"assets":assets}).to_string(),
+    )?;
+    let mut app = App::new(paths);
+    app.releases.push(id.into());
+    let mut runtime = test_runtime();
+    for page in [
+        Page::Available,
+        Page::Projects,
+        Page::Settings,
+        Page::Installed,
+    ] {
+        app.key(KeyCode::Tab);
+        assert_eq!(app.page, page)
+    }
+    app.key(KeyCode::BackTab);
+    app.key(KeyCode::Left);
+    assert_eq!(app.page, Page::Projects);
+    scan(&mut app).await;
+    for theme in ThemeChoice::ALL {
+        app.paths.settings.theme = theme;
+        let frame = compact(&app);
+        for text in [
+            "Project inspector",
+            "Avalon",
+            "Missing editor",
+            "Project pin",
+            "[q] Quit",
+        ] {
+            assert!(frame.contains(text), "{text}\n{frame}")
+        }
+    }
+    let preview = app.key(KeyCode::Enter).unwrap();
+    run_job(&mut app, preview).await;
+    assert!(compact(&app).contains("Open project after installation"));
+    click(&mut app, &mut runtime, "Export templates")?;
+    assert!(app.install_templates);
+    assert!(compact(&app).contains("2.0 MiB"));
+    app.update(Msg::Accept);
+    assert_eq!(app.downloads.queued(), 2);
+    let job = app.key(KeyCode::Enter).unwrap();
+    run_job(&mut app, job).await;
+    app.update(Msg::Accept);
+    assert_eq!(app.downloads.items.len(), 2);
+    assert_eq!(app.downloads.consumers(1).len(), 1);
+    assert!(compact(&app).contains("+2 queued"));
+    click(&mut app, &mut runtime, "[D] 4.5-stable")?;
+    click(&mut app, &mut runtime, "Templates    Queued")?;
+    assert_eq!(app.downloads.selection(), 1);
+    app.update(Msg::Choice(0));
+    app.download_action('x');
+    assert!(compact(&app).contains("Cancel launch · Avalon"));
+    app.update(Msg::Close);
+    app.update(Msg::Close);
+    assert!(app.focus.contains_path(["builds"]));
+    app.request_quit();
+    assert!(compact(&app).contains("▶ [ Continue downloading ]"));
+    app.update(Msg::Close);
+    assert!(!app.quitting);
+    app.key(KeyCode::Char('d'));
+    app.update(Msg::Accept);
+    assert!(app.downloads.consumers(1).is_empty());
+    app.request_quit();
+    app.update(Msg::Accept);
+    assert!(!app.downloads.busy() && app.quitting);
+    assert!(
+        app.activity
+            .iter()
+            .any(|s| s.contains("Automatic launch cancelled"))
+    );
+    Ok(())
+}
+
+fn cached_fixture(paths: &Paths, id: &str, tpl: bool, valid: bool) -> Result<()> {
+    use crate::core::verifier;
+    use std::{fs, io::Write};
+    use zip::{ZipWriter, write::SimpleFileOptions};
+    fs::create_dir_all(paths.downloads())?;
+    let name = github::filename(id, tpl)?;
+    let file = paths.downloads().join(&name);
+    let mut zip = ZipWriter::new(fs::File::create(&file)?);
+    let mut add = |path: &str, body: &str| -> Result<()> {
+        zip.start_file(path, SimpleFileOptions::default())?;
+        zip.write_all(body.as_bytes())?;
+        Ok(())
+    };
+    if !valid {
+        add("invalid", "broken")?
+    } else if tpl {
+        add("templates/version.txt", &id.replace('-', "."))?;
+        add("templates/linux_debug.x86_64", "debug")?;
+        add("templates/linux_release.x86_64", "release")?;
+    } else {
+        add(
+            if cfg!(target_os = "macos") {
+                "Godot.app/Contents/MacOS/Godot"
+            } else {
+                name.trim_end_matches(".zip")
+            },
+            "editor",
+        )?;
+    }
+    zip.finish()?;
+    let assets = [false, true].map(|tpl| {
+        serde_json::json!({
+            "name": github::filename(id, tpl).unwrap(),
+            "size": 999999,
+            "browser_download_url": "http://127.0.0.1/unused"
+        })
+    });
+    fs::write(
+        paths.cache().join(format!("{id}.json")),
+        serde_json::json!({"tag_name":id,"assets":assets}).to_string(),
+    )?;
+    let mut sums = String::new();
+    for t in [false, true] {
+        let n = github::filename(id, t)?;
+        if let Ok(hash) = verifier::file(&paths.downloads().join(&n)) {
+            sums.push_str(&format!("{hash}  {n}\n"))
+        }
+    }
+    fs::write(paths.cache().join(format!("{id}-SHA512-SUMS.txt")), sums)?;
+    Ok(())
+}
+
+async fn drain_queue(app: &mut App) {
+    use downloads::State::Active;
+    tokio::time::timeout(Duration::from_secs(10), async {
+        while app.downloads.busy() {
+            app.poll_downloads().await;
+            assert!(
+                app.downloads
+                    .items
+                    .iter()
+                    .filter(|i| i.state == Active)
+                    .count()
+                    <= 1
+            );
+            tokio::time::sleep(Duration::from_millis(2)).await
+        }
+    })
+    .await
+    .unwrap()
+}
+
+#[tokio::test]
+async fn queue_runs_past_failure_and_retries_only_the_missing_component() -> Result<()> {
+    use downloads::State::*;
+    use std::fs;
+    let (_tmp, paths) = fixture()?;
+    let mut app = App::new(paths.clone());
+    let first = "4.5-stable";
+    let second = "4.6-stable";
+    cached_fixture(&paths, first, false, false)?;
+    cached_fixture(&paths, first, true, false)?;
+    cached_fixture(&paths, second, false, true)?;
+    for id in [first, second] {
+        let job = app.preview_download(id.into(), false).unwrap();
+        run_job(&mut app, job).await;
+        if id == first {
+            app.update(Msg::Toggle('t'));
+        }
+        let frame = compact(&app);
+        assert!(frame.contains("Verified cache") && frame.contains("0.0 MiB"));
+        app.update(Msg::Accept);
+    }
+    drain_queue(&mut app).await;
+    assert_eq!(
+        app.downloads
+            .items
+            .iter()
+            .map(|i| i.state)
+            .collect::<Vec<_>>(),
+        [Failed, Blocked, Installed]
+    );
+    assert!(app.usable(second) && !app.usable(first));
+    cached_fixture(&paths, first, false, true)?;
+    app.downloads.selected = Some(1);
+    app.download_action('r');
+    drain_queue(&mut app).await;
+    assert!(app.usable(first));
+    assert_eq!(app.downloads.items[1].state, Failed);
+    fs::remove_file(paths.downloads().join(github::filename(first, false)?))?;
+    cached_fixture(&paths, first, true, true)?;
+    app.downloads.selected = Some(2);
+    app.download_action('r');
+    assert!(app.downloads.using(first));
+    app.row = 0;
+    for key in ['c', 'd', 'v'] {
+        assert!(app.key(KeyCode::Char(key)).is_none());
+        assert!(app.modal.is_none())
+    }
+    app.row = 1;
+    assert!(matches!(app.key(KeyCode::Enter),Some(Job::Launch(id))if id==second));
+    drain_queue(&mut app).await;
+    assert_eq!(app.templates(first), TemplateStatus::Installed);
+    assert!(app.downloads.items.iter().all(|i| i.state == Installed));
+    assert!(!compact(&app).contains("+1 queued"));
+    Ok(())
+}
+
+#[tokio::test]
+async fn repeated_setup_across_publication_only_launches_once() -> Result<()> {
+    let (_tmp, mut paths) = fixture()?;
+    let id = "4.5-stable";
+    paths.cwd = project_at(&paths, "Windward", "4.5")?;
+    paths.settings.discovery.godot = false;
+    cached_fixture(&paths, id, false, true)?;
+    cached_fixture(&paths, id, true, true)?;
+    let mut app = App::new(paths);
+    app.update(Msg::Tab(Page::Projects));
+    for attempt in 0..2 {
+        let job = app.key(KeyCode::Enter).unwrap();
+        run_job(&mut app, job).await;
+        app.update(Msg::Toggle('t'));
+        assert!(app.open_after && app.install_templates);
+        if attempt == 1 {
+            drain_queue(&mut app).await;
+            assert_eq!(app.followups.len(), 1);
+            assert_eq!(app.templates(id), TemplateStatus::Installed);
+        }
+        app.update(Msg::Accept);
+    }
+    assert_eq!(app.followups.len(), 1);
+    assert_eq!(app.downloads.items.len(), 2);
+    assert!(!app.downloads.busy());
+    let job = app.key(KeyCode::Char('t')).unwrap();
+    run_job(&mut app, job).await;
+    app.update(Msg::Accept);
+    assert_eq!(app.downloads.queued(), 1);
+    assert!(app.downloads.current().unwrap().templates);
+    Ok(())
+}
+
+#[tokio::test]
+async fn empty_views_discovery_settings_and_project_search() -> Result<()> {
+    let (_tmp, mut paths) = fixture()?;
+    paths.settings.discovery.godot = false;
+    let game = project_at(&paths, "Nightfall Ω", "studio-nightly")?;
+    let mut app = App::new(paths);
+    scan(&mut app).await;
+    app.update(Msg::Tab(Page::Projects));
+    assert!(compact(&app).contains("No projects registered"));
+    app.key(KeyCode::Char('D'));
+    assert!(compact(&app).contains("No downloads this session"));
+    app.update(Msg::Close);
+    app.update(Msg::Tab(Page::Settings));
+    app.key(KeyCode::Char('j'));
+    assert!(compact(&app).contains("No directories configured"));
+    click(&mut app, &mut test_runtime(), "Scan configured directories")?;
+    assert!(!app.form.discovery.startup);
+    app.update(Msg::Close);
+    app.key(KeyCode::Char('d'));
+    assert!(app.form.discovery.startup);
+    app.key(KeyCode::Char('j'));
+    app.update(Msg::DialogAction('a'));
+    app.inputs[0] = InputState::new(game.parent().unwrap().to_string_lossy());
+    let check = app.update(Msg::Accept).unwrap();
+    run_job(&mut app, check).await;
+    assert_eq!(app.form.discovery.roots.len(), 1);
+    app.update(Msg::Close);
+    let save = app.key(KeyCode::Char('s')).unwrap();
+    run_job(&mut app, save).await;
+    scan(&mut app).await;
+    app.update(Msg::Tab(Page::Projects));
+    for query in ["NIGHTFALL", "games", "absent"] {
+        app.key(KeyCode::Char('/'));
+        app.inputs[0] = InputState::new(query);
+        app.update(Msg::Accept);
+        assert_eq!(app.ids().len(), usize::from(query != "absent"));
+    }
+    app.key(KeyCode::Esc);
+    assert_eq!(app.selected_project().unwrap().path, game);
+    app.key(KeyCode::Enter);
+    assert!(app.modal == Some(Modal::Register));
+    assert_eq!(app.inputs[0].value(), "studio-nightly");
     Ok(())
 }

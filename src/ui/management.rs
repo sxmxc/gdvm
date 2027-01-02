@@ -1,0 +1,517 @@
+use super::*;
+use crate::app::downloads::{Item, State};
+use ratcn::runtime::{
+    Component, Event, EventCtx, EventResult, KeyCode, MouseButton, MouseKind, ScopeOptions,
+    ScrollDirection,
+};
+
+fn transfer(item: &Item) -> String {
+    let mut label = String::new();
+    if let Some((speed, eta)) = item.rate() {
+        label = format!("  {}/s", size(speed));
+        if let Some(t) = eta {
+            label.push_str(&format!("  {:02}:{:02}", t / 60, t % 60))
+        }
+    }
+    label
+}
+pub fn progress(ctx: &mut Surface<'_>, item: &Item, area: Rect) {
+    let count = ctx.state().downloads.queued();
+    let mut text = format!("[D] {} · {} · {}", item.id, item.component(), item.status());
+    let suffix = if count > 0 {
+        format!("  +{count} queued")
+    } else {
+        String::new()
+    };
+    if item.fraction().is_none() {
+        text.push('…')
+    }
+    if let Some((n, t)) = item.fraction()
+        && area.width >= 100
+    {
+        let filled = (n.saturating_mul(12) / t) as usize;
+        text.push_str(&format!(
+            "  [{}{}]",
+            "█".repeat(filled),
+            "░".repeat(12 - filled)
+        ))
+    }
+    let rate = transfer(item);
+    let width = area.width as usize;
+    if Span::raw(&text).width() + suffix.len() + rate.len() <= width {
+        text.push_str(&rate)
+    }
+    if Span::raw(&text).width() + suffix.len() <= width {
+        text.push_str(&suffix)
+    }
+    let ui = Theme::new(ctx.state().theme());
+    ctx.component(
+        "progress",
+        Button::new(middle(&text, width))
+            .ghost()
+            .style(move |_| ui.button('D'))
+            .on_press(|| Msg::Action('D')),
+        area,
+    );
+}
+
+fn toggle(ctx: &mut Surface<'_>, area: Rect, key: char, label: String, checked: bool) {
+    let id = format!("check-{key}");
+    let focused = ctx
+        .state()
+        .focus
+        .contains_path(["dialog".to_owned(), id.clone()]);
+    let [marker, field] = Layout::horizontal([Length(2), Min(0)]).areas(area);
+    if focused {
+        ctx.paint_widget("▶".bold(), marker)
+    }
+    ctx.component(
+        id,
+        Checkbox::new(label)
+            .checked_marker("[x]")
+            .unchecked_marker("[ ]")
+            .checked(move |_| checked, move |_| Msg::Toggle(key)),
+        field,
+    );
+    emphasize(ctx, field, focused)
+}
+
+pub fn install(ctx: &mut Surface<'_>, area: Rect) {
+    let app = ctx.state();
+    let Some(p) = &app.preview else { return };
+    let ui = Theme::new(app.theme());
+    let [title, project, editor, export, launch, _, details] = Layout::vertical([
+        Length(1),
+        Length(1),
+        Length(1),
+        Length(1),
+        Length(1),
+        Length(1),
+        Min(0),
+    ])
+    .areas(area);
+    let edition = if p.id.ends_with("-mono") {
+        ".NET/Mono"
+    } else {
+        "Standard"
+    };
+    ctx.paint_widget(
+        format!("Godot {} · {edition}", p.id)
+            .bold()
+            .fg(ui.controls.primary),
+        title,
+    );
+    let mut total = Some(0u64);
+    let mut text = vec![format!(
+        "Cache space available    {} · {}",
+        size(p.cache_free),
+        app.paths.display_path(&app.paths.downloads())
+    )];
+    for (row, asset, tpl, checked) in [
+        (editor, &p.editor, false, app.install_editor),
+        (export, &p.export, true, app.install_templates),
+    ] {
+        let name = if tpl {
+            "Export templates"
+        } else {
+            "Godot editor"
+        };
+        let Some(a) = asset else {
+            ctx.paint_widget(
+                if tpl {
+                    "      Export templates unavailable"
+                } else {
+                    "      Editor installed"
+                },
+                row,
+            );
+            continue;
+        };
+        let queued = app.downloads.find(&p.id, tpl).is_some_and(Item::pending);
+        let installed = if tpl {
+            !p.templates
+                && app.templates(&p.id) == crate::core::templates::TemplateStatus::Installed
+        } else {
+            app.usable(&p.id)
+        };
+        let label = if installed {
+            "Installed".into()
+        } else if queued {
+            "Already queued".into()
+        } else if a.cached {
+            "Verified cache".into()
+        } else {
+            a.bytes.map(size).unwrap_or_else(|| "Unknown size".into())
+        };
+        toggle(
+            ctx,
+            row,
+            if tpl { 't' } else { 'e' },
+            format!("{name:<24} {label}"),
+            checked,
+        );
+        if checked && !installed && !a.cached && !queued {
+            total = total.zip(a.bytes).and_then(|(t, n)| n.checked_add(t))
+        }
+        let target = if tpl {
+            p.template_target.clone()
+        } else {
+            app.paths.versions().join(&p.id)
+        };
+        text.push(format!(
+            "{name:<24} {} free",
+            a.free.map(size).unwrap_or_else(|| "Unknown".into())
+        ));
+        text.push(format!(
+            "  {}",
+            middle(
+                &app.paths.display_path(&target),
+                area.width.saturating_sub(2) as usize
+            )
+        ))
+    }
+    if let Some(proj) = &app.setup {
+        let warning = app.compatibility(proj, &p.id).unwrap_or_default();
+        ctx.paint_widget(
+            middle(
+                &format!("{}  {warning}", proj.meta.name),
+                area.width as usize,
+            )
+            .fg(ui.controls.warning),
+            project,
+        );
+        toggle(
+            ctx,
+            launch,
+            'o',
+            "Open project after installation".into(),
+            app.open_after,
+        )
+    }
+    text.insert(
+        0,
+        format!(
+            "Total download           {}",
+            total.map(size).unwrap_or_else(|| "Unknown".into())
+        ),
+    );
+    text.push("Extracted size unknown until the archive is inspected.".into());
+    if p.templates {
+        text.push("Adopt only an exact match. Existing files stay unchanged.".into())
+    }
+    ctx.paint_widget(Paragraph::new(text.join("\n")), details);
+}
+fn command(ctx: &mut Surface<'_>, key: char, text: &str, area: Rect) {
+    let ui = Theme::new(ctx.state().theme());
+    ctx.component(
+        format!("action-{key}"),
+        Button::new(text.to_owned())
+            .ghost()
+            .style(move |_| ui.button(key))
+            .on_press(move || Msg::DialogAction(key)),
+        area,
+    )
+}
+struct List {
+    rows: Vec<String>,
+    start: usize,
+    selected: usize,
+}
+impl Component<App, Msg> for List {
+    fn scope_options(&self, _: &App) -> ScopeOptions {
+        ScopeOptions::default().focusable(true)
+    }
+    fn declare(&mut self, ctx: &mut Surface<'_>) {
+        let ui = Theme::new(ctx.state().theme());
+        let height = ctx.area().height as usize;
+        self.start = (self.selected + 1).saturating_sub(height);
+        let lines = self
+            .rows
+            .iter()
+            .enumerate()
+            .skip(self.start)
+            .take(height)
+            .map(|(i, row)| {
+                if i == self.selected {
+                    Line::from(format!("▶ {row}"))
+                        .bg(ui.selection)
+                        .fg(ui.selected_text())
+                        .bold()
+                } else {
+                    Line::from(format!("  {row}"))
+                }
+            })
+            .collect::<Vec<_>>();
+        ctx.paint_widget(Paragraph::new(lines), ctx.area())
+    }
+    fn handle_event(&mut self, event: &Event, _: &App, ctx: &mut EventCtx<'_>) -> EventResult<Msg> {
+        if let Event::Mouse(mouse) = event {
+            let index = match mouse.kind {
+                MouseKind::Scroll(ScrollDirection::Down) => self.selected + 1,
+                MouseKind::Scroll(ScrollDirection::Up) => self.selected.saturating_sub(1),
+                MouseKind::Click(MouseButton::Left) => {
+                    self.start + mouse.row.saturating_sub(ctx.area().y) as usize
+                }
+                _ => return EventResult::Ignored,
+            };
+            if index < self.rows.len() {
+                return EventResult::Emit(Msg::Choice(index));
+            }
+        }
+        EventResult::Ignored
+    }
+}
+
+pub fn list(ctx: &mut Surface<'_>, kind: Modal, area: Rect) -> u16 {
+    let app = ctx.state();
+    let ui = Theme::new(app.theme());
+    let id = app.dialog_id.as_deref().unwrap_or_default();
+    let mut selected = app.projects.choice;
+    let mut max = 0;
+    let (table, rows, empty) = match kind {
+        Modal::Downloads => {
+            let [heading, table, details, commands] =
+                Layout::vertical([Length(1), Min(2), Length(4), Length(1)]).areas(area);
+            ctx.paint_widget(
+                "  Build                       Component    Status"
+                    .fg(ui.controls.muted_foreground),
+                heading,
+            );
+            let rows: Vec<String> = app
+                .downloads
+                .items
+                .iter()
+                .map(|i| {
+                    format!(
+                        "{:<27} {:<12} {}",
+                        middle(&i.id, 27),
+                        i.component(),
+                        i.status()
+                    )
+                })
+                .collect();
+            selected = app.downloads.selection();
+            let [cancel, retry, clear] =
+                Layout::horizontal([Length(17), Length(16), Min(0)]).areas(commands);
+            if let Some(i) = app.downloads.selected() {
+                if i.pending() || i.state == State::Blocked {
+                    command(ctx, 'x', "[x] Cancel", cancel)
+                }
+                if i.state == State::Failed && !i.detached {
+                    command(ctx, 'r', "[r] Retry", retry)
+                }
+                let mut info = if i.detached {
+                    "Destination changed. Restore the original settings to retry.".into()
+                } else if let Some((_, e)) = &app.dialog_error {
+                    e.clone()
+                } else if !i.error.is_empty() {
+                    i.error.clone()
+                } else if let Some(Progress::Bytes(n, total)) = &i.progress {
+                    format!(
+                        "Downloaded {} / {}{}",
+                        size(*n),
+                        total.map(size).unwrap_or_else(|| "unknown".into()),
+                        transfer(i)
+                    )
+                } else {
+                    format!("{} · {} · {}", i.id, i.component(), i.status())
+                };
+                info.push_str(&format!("\n{}", app.paths.display_path(&i.target)));
+                for p in app.downloads.consumers(i.key) {
+                    info.push_str(&format!("\nOpen after setup · {}", p.meta.name))
+                }
+                let lines = wrap_lines(&info, details.width as usize);
+                max = lines.len().saturating_sub(details.height as usize) as u16;
+                ctx.paint_widget(
+                    Paragraph::new(lines.join("\n"))
+                        .scroll((app.dialog_scroll.min(max), 0))
+                        .fg(if i.error.is_empty() {
+                            ui.controls.foreground
+                        } else {
+                            ui.controls.warning
+                        }),
+                    details,
+                );
+            }
+            if app
+                .downloads
+                .items
+                .iter()
+                .any(|i| matches!(i.state, State::Installed | State::Cancelled))
+            {
+                command(ctx, 'c', "[c] Clear finished", clear)
+            }
+            (table, rows, "No downloads this session.")
+        }
+        Modal::Discovery => {
+            let [godot, remember, startup, _, head, table, actions, note] = Layout::vertical([
+                Length(1),
+                Length(1),
+                Length(1),
+                Length(1),
+                Length(1),
+                Min(0),
+                Length(1),
+                Length(1),
+            ])
+            .areas(area);
+            let prefs = &app.form.discovery;
+            toggle(
+                ctx,
+                godot,
+                'g',
+                "Discover projects known to Godot".into(),
+                prefs.godot,
+            );
+            toggle(
+                ctx,
+                remember,
+                'r',
+                "Remember projects opened or pinned through GDVM".into(),
+                prefs.remember,
+            );
+            toggle(
+                ctx,
+                startup,
+                's',
+                "Scan configured directories on startup".into(),
+                prefs.startup,
+            );
+            ctx.paint_widget("Project directories".bold(), head);
+            let [add, remove, refresh] = Layout::horizontal([Fill(1); 3]).areas(actions);
+            command(ctx, 'a', "[a] Add directory", add);
+            if !prefs.roots.is_empty() {
+                command(ctx, 'd', "[d] Remove", remove)
+            }
+            command(ctx, 'f', "[f] Rescan saved", refresh);
+            ctx.paint_widget(
+                "Return to Settings to save or discard changes.".fg(ui.controls.muted_foreground),
+                note,
+            );
+            (
+                table,
+                prefs
+                    .roots
+                    .iter()
+                    .map(|p| {
+                        middle(
+                            &app.paths.display_path(p),
+                            table.width.saturating_sub(2) as usize,
+                        )
+                    })
+                    .collect(),
+                "No directories configured.",
+            )
+        }
+        Modal::Dependencies => {
+            let [title, table] = Layout::vertical([Length(2), Min(0)]).areas(area);
+            let note =
+                if app.projects.scanning() || app.projects.incomplete || app.projects.readonly {
+                    " · partial results"
+                } else {
+                    ""
+                };
+            ctx.paint_widget(format!("Pinned to {id}{note}").bold(), title);
+            (
+                table,
+                app.projects
+                    .dependencies(id)
+                    .iter()
+                    .map(|p| {
+                        format!(
+                            "{:<24} {:<16} {}",
+                            middle(&p.meta.name, 24),
+                            p.source(None),
+                            middle(&app.paths.display_path(&p.path), 23)
+                        )
+                    })
+                    .collect(),
+                "No known pins. Global default usage is excluded.",
+            )
+        }
+        _ => {
+            let [title, table] = Layout::vertical([Length(3), Min(0)]).areas(area);
+            let p = app.projects.subject.as_ref().unwrap();
+            let current = p.engine(app.global.as_deref()).unwrap_or("—");
+            ctx.paint_widget(
+                Paragraph::new(format!(
+                    "{}\n{} · {current}",
+                    middle(&p.meta.name, 66),
+                    p.source(app.global.as_deref())
+                ))
+                .bold(),
+                title,
+            );
+            (
+                table,
+                app.choices()
+                    .iter()
+                    .map(|id| {
+                        let note = app.compatibility(p, id).unwrap_or_else(|| {
+                            if *id == current {
+                                "Current".into()
+                            } else {
+                                "Installed".into()
+                            }
+                        });
+                        format!("{:<26} {}", middle(id, 26), note)
+                    })
+                    .collect(),
+                "No usable editors.",
+            )
+        }
+    };
+    if rows.is_empty() {
+        ctx.paint_widget(Paragraph::new(empty).centered(), table)
+    }
+    ctx.component(
+        "list",
+        List {
+            rows,
+            start: 0,
+            selected,
+        },
+        table,
+    );
+    max
+}
+pub fn navigate(kind: Modal, key: KeyCode, app: &App, max: u16) -> Option<Msg> {
+    let (selected, len) = match kind {
+        Modal::Downloads => (app.downloads.selection(), app.downloads.items.len()),
+        Modal::Discovery => (app.projects.choice, app.form.discovery.roots.len()),
+        Modal::ChoosePin | Modal::OpenWith => (app.projects.choice, app.choices().len()),
+        Modal::Dependencies => (
+            app.projects.choice,
+            app.projects.dependencies(app.dialog_id.as_deref()?).len(),
+        ),
+        _ => return None,
+    };
+    let row = match key {
+        KeyCode::Char(c @ ('x' | 'c' | 'r' | 'a' | 'd' | 'f')) => {
+            return Some(Msg::DialogAction(c));
+        }
+        KeyCode::Enter
+            if len > 0
+                && matches!(
+                    kind,
+                    Modal::ChoosePin | Modal::OpenWith | Modal::Dependencies
+                ) =>
+        {
+            return Some(Msg::Accept);
+        }
+        KeyCode::Down => selected + 1,
+        KeyCode::Up => selected.saturating_sub(1),
+        KeyCode::Home => 0,
+        KeyCode::End => len,
+        KeyCode::PageUp if max > 0 => {
+            return Some(Msg::ScrollDialog(app.dialog_scroll.saturating_sub(3)));
+        }
+        KeyCode::PageDown if max > 0 => {
+            return Some(Msg::ScrollDialog((app.dialog_scroll + 3).min(max)));
+        }
+        KeyCode::PageDown => selected + 6,
+        KeyCode::PageUp => selected.saturating_sub(6),
+        _ => return None,
+    };
+    Some(Msg::Choice(row.min(len.saturating_sub(1))))
+}

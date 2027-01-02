@@ -25,7 +25,7 @@ pub struct Entry {
 }
 
 impl Entry {
-    fn read(paths: &Paths, id: String) -> Self {
+    pub fn read(paths: &Paths, id: String) -> Self {
         match paths.manifest(&id) {
             Ok(build) => {
                 let problem = build.check_binary().err().map(|err| Problem {
@@ -164,16 +164,20 @@ impl Paths {
             }
             builds.push(Entry::read(self, id));
         }
-        builds.sort_by(|a, b| {
-            let custom = |entry: &Entry| entry.build.as_ref().is_some_and(|b| b.custom);
-            match (custom(a), custom(b)) {
-                (true, true) => a.id.cmp(&b.id),
-                (false, false) => version::compare(&a.id, &b.id, false),
-                (a, b) => a.cmp(&b),
-            }
-        });
+        sort_entries(&mut builds);
         Ok(builds)
     }
+}
+
+pub fn sort_entries(builds: &mut [Entry]) {
+    builds.sort_by(|a, b| {
+        let custom = |entry: &Entry| entry.build.as_ref().is_some_and(|b| b.custom);
+        match (custom(a), custom(b)) {
+            (true, true) => a.id.cmp(&b.id),
+            (false, false) => version::compare(&a.id, &b.id, false),
+            (a, b) => a.cmp(&b),
+        }
+    });
 }
 
 fn check_links(engine: &Path, relative: &Path) -> Result<()> {

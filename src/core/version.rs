@@ -45,6 +45,9 @@ impl Version {
         Some(Self(major, minor, patch, stage))
     }
 
+    pub fn series(self) -> (u32, u32) {
+        (self.0, self.1)
+    }
     pub fn channel(self) -> &'static str {
         match self.3 {
             Stage::Dev(_) => "DEV",
