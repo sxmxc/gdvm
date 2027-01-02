@@ -1,7 +1,7 @@
 ---
-name: "\\U0001F680 Feature request"
-about: I have a suggestion (and may want to implement it \U0001F642)!
-title: "[FEATURE] - \\U0001F680 Feature request"
+name: "\U0001F680 Feature request"
+about: "I have a suggestion (and may want to implement it \U0001F642!"
+title: "[FEATURE] \U0001F680 - Feature request"
 labels: enhancement
 assignees: ''
 
