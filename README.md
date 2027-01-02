@@ -118,11 +118,21 @@ In **Settings**, press **j**. Use **Tab** and **Space** for discovery preference
 | **n** | Read cached release notes on Available Releases. Scroll with **↑** / **↓** or **PgUp** / **PgDn**. Press **b** to open the GitHub release page in a browser. Older caches may lack notes until you refresh with **f**. |
 | **p** | Switch between Stable, RC (release candidate), and Beta. The tab count covers both editions of the selected channel. |
 | **P** (Shift+p) | Show full editor, template, and pin paths. Scroll with **↑** and **↓**. |
-| **Esc** | Dismiss a notification or clear the search and edition filters. |
+| **Ctrl+P** | Search commands for the current tab. Select with **↑** / **↓**, run with **Enter**, or return with **Esc**. The palette shows the shortcut and explains unavailable actions. Confirmation prompts still apply. |
+| **F** | Combine status filters and choose a sort order. |
+| **`*`** | Toggle a favorite. A heart marks favorites in both lists. |
+| **S** | Review storage and remove individual components. |
+| **Esc** | Dismiss a notification or reset the current tab’s search, edition, filters and sort order. |
 | **?** | Show keyboard shortcuts. Press **Esc** to return. |
 | **a** | Open recent activity and errors. Scroll with **↑** and **↓**, then press **Esc** to return. |
 
-Installed and Available Releases keep separate searches and edition filters. Installed lists official versions oldest first, followed by custom IDs in alphabetical order. Available Releases shows the newest versions first. Standard comes before .NET for the same version.
+Installed and Available Releases keep separate searches, filters and sorting for the session. By default, Installed lists official versions oldest first, followed by custom IDs in alphabetical order. Available Releases shows the newest versions first. Standard comes before .NET for the same version.
+
+Press **F**, move with **↑** / **↓**, and press **Space** to toggle a filter or select a sort order. Press **Enter** to apply, **r** to reset the choices in the dialog or **Esc** to cancel. Filters combine with **/** search and **m** edition. The selection follows the build ID while it still matches.
+
+- Filter by installed, missing templates, available updates, custom, favorite or no known project references. Updates use cached catalogs. Use **U**, then **f**, to refresh a channel.
+- **No known project references** checks the current pin, known projects’ pins and projects following the global default. Incomplete scans and unreadable projects leave usage unknown and exclude those builds. Unregistered projects elsewhere can still depend on an editor.
+- Sort by newest version, latest installation or registration, last successful gdvm launch, or largest disk usage. Unknown values sort last. Older registrations may lack installation dates. Favorites and successful editor and game launches are recorded by build ID in `~/.gdvm/builds.json`. Build history starts with v0.8.0.
 
 gdvm fetches the release history in the background when you browse a channel. Searches include older pages. If a refresh fails, gdvm shows cached results when available. An **Incomplete catalog** warning means some pages may be missing. Press **f** in **Available Releases** to retry and **a** for details.
 
@@ -155,9 +165,17 @@ Commit `.godot-version` to share the pin with your team. Each developer needs to
 | **r** · Register custom | Add an editor you already have on disk. |
 | **v** · Verify | Check installed files and any remaining download archives against the SHA-512 hashes recorded at installation or registration. This works offline. |
 | **c** · Clear cache | Review and confirm deletion of downloaded Godot ZIP and TPZ archives. Installed editors and templates stay in place. |
-| **d** · Remove | Confirm removal of a managed editor or unregister a custom build. Custom files, templates, downloads, and project pins stay in place. Review affected pins before confirming. Removing the default also clears the global selection. |
+| **d** · Remove | Confirm removal of a managed editor or unregister a custom build. Custom files and pins stay in place. Templates and downloads stay unless you select them. Review affected projects before confirming. Removing the default also clears the global selection. |
 
 Before extracting an official download, gdvm checks it against the release's `SHA512-SUMS.txt`. It checks cached archives again before reuse. For custom builds, verification tells you whether the files have changed since registration.
+
+### Review storage and clean up files
+
+On Installed or Available Releases, press **S**. Select an editor, template directory, ZIP or TPZ to see its size and the total for that version. Press **Enter** to review the full path, estimated savings and known projects. Use **↑** / **↓** to scroll. Press **y** to confirm or **Esc** to cancel. After cleanup, Activity shows the file bytes removed. Filesystem compression and shared blocks can affect the change in free space.
+
+- When removing an editor with **d**, press **t** to include templates, **z** for the editor ZIP or **p** for the template TPZ. Each available option starts unchecked.
+- An orphan has no corresponding editor in this library. gdvm retains template receipts when you remove an editor. Older leftover directories without receipts are protected. Shared and unmanaged files stay in place. Cleanup checks the selected files again before deleting them.
+- To delete each verified archive after a successful installation, turn on **Delete archive after install** with **x** in Settings and press **s**. This is off by default. Reinstalling without a cached archive requires a new download.
 
 ### Investigate an unavailable editor
 

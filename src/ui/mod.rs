@@ -23,8 +23,12 @@ use ratcn::{
 use theme::Theme;
 use throbber_widgets_tui::{Throbber, ThrobberState};
 
-fn size(n: u64) -> String {
-    if n >= 1 << 30 {
+pub(crate) fn size(n: u64) -> String {
+    if (1..1024).contains(&n) {
+        format!("{n} B")
+    } else if (1024..1 << 20).contains(&n) {
+        format!("{:.1} KiB", n as f64 / 1024.)
+    } else if n >= 1 << 30 {
         format!("{:.2} GiB", n as f64 / 1073741824.)
     } else {
         format!("{:.1} MiB", n as f64 / 1048576.)
@@ -326,6 +330,15 @@ fn settings(ctx: &mut Surface<'_>, app: &App, area: Rect) {
             .fg(ui.controls.warning),
         token,
     );
+    let [command, cleanup] = Layout::horizontal([Length(34), Min(0)]).areas(command);
+    let cleanup = marker(ctx, "cleanup", cleanup);
+    ctx.component(
+        "cleanup",
+        Checkbox::new("[x] Delete archive after install")
+            .checked(|a: &App| a.form.discard_archives, Msg::DiscardArchives),
+        cleanup,
+    );
+    emphasize(ctx, cleanup, app.focus.contains_path(["cleanup"]));
     let command = marker(ctx, "command", command);
     ctx.component(
         "command",
@@ -538,7 +551,12 @@ fn browser(ctx: &mut Surface<'_>, app: &App, area: Rect, ids: &[&str]) {
             " Loading releases…".into()
         }
     } else {
-        format!(" Showing {} of {total}", ids.len())
+        let active = filter.criteria.summary();
+        if active.is_empty() {
+            format!(" Showing {} of {total} · F Filters · S Storage", ids.len())
+        } else {
+            format!(" F {active} · Esc reset · {}/{total}", ids.len())
+        }
     };
     ctx.paint_widget(
         Paragraph::new(summary).fg(ui.controls.muted_foreground),
@@ -555,7 +573,12 @@ fn browser(ctx: &mut Surface<'_>, app: &App, area: Rect, ids: &[&str]) {
             "Release data unavailable."
         } else if available && app.catalog_time.is_none() && total == 0 {
             "Loading releases…"
-        } else if !filter.query.is_empty() || filter.flavor != crate::app::Flavor::All {
+        } else if filter.criteria.flags[5] && app.references_unknown() {
+            "Project references are incomplete. Unknown builds are excluded. Press Esc to reset."
+        } else if !filter.query.is_empty()
+            || filter.flavor != crate::app::Flavor::All
+            || filter.criteria != Default::default()
+        {
             "No matches. Press Esc to reset the filters."
         } else {
             "No releases found. Press p to switch channels or f to reload."
@@ -631,7 +654,7 @@ fn inspector(ctx: &mut Surface<'_>, app: &App, id: &str, area: Rect) {
                     "[d] Delete"
                 },
                 remove,
-                app.progress.is_some(),
+                app.progress.is_some() || app.downloads.busy(),
             );
         }
         return;
@@ -811,7 +834,7 @@ fn inspector(ctx: &mut Surface<'_>, app: &App, id: &str, area: Rect) {
                 "[d] Delete"
             },
             remove,
-            busy || pending,
+            busy || pending || app.downloads.busy(),
         );
     } else if let Some(i) = app.downloads.find(id, false) {
         let [view, add] = Layout::horizontal([Fill(1); 2]).areas(primary);
@@ -828,6 +851,11 @@ fn footer(f: &mut Frame, app: &App, area: Rect) {
     let ui = Theme::new(app.theme());
     let busy = app.progress.is_some();
     let hints = match app.modal {
+        Some(Modal::Palette) => "[↑↓] Select   [Enter] Run   [Esc] Close".into(),
+        Some(Modal::Storage) => "[↑↓] Select   [Enter] Review   [Esc] Close".into(),
+        Some(Modal::Criteria) => {
+            "[↑↓] Select   [Space] Toggle   [r] Reset   [Enter] Apply   [Esc] Cancel".into()
+        }
         Some(Modal::Notes) => "[↑↓] Scroll   [b] Browser   [Esc] Back".into(),
         Some(Modal::Updates) => "[↑↓] Select   [Enter] Review   [n] Notes   [f] Refresh".into(),
         Some(Modal::Downloads) => "[↑↓] Select   [PgUp/PgDn] Details   [Esc] Close".into(),
@@ -879,6 +907,9 @@ fn footer(f: &mut Frame, app: &App, area: Rect) {
                 }
                 if !busy && !app.can_unpin() && area.width >= 100 {
                     keys.push("[a] Activity");
+                }
+                if area.width >= 112 {
+                    keys.push("[Ctrl+P] Commands");
                 }
                 keys.push("[?] Help");
             }
