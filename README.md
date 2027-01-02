@@ -51,6 +51,15 @@ If the current folder or one of its parents contains `project.godot`, gdvm opens
 
 ![Available Releases with Standard and .NET editors](docs/screenshots/available.png)
 
+### Check for Godot updates
+
+1. On **Installed**, select a working official build and press **U** (Shift+u). The inspector shows a candidate from the local catalog when available. Press **f** in the updates dialog to refresh it. A stale or incomplete catalog can miss releases.
+2. Choose a build for the same platform, edition and channel. Stable builds show separate patch, minor and major choices. RC and Beta builds stay in their respective channels. Each choice shows the newest matching build you haven’t installed. Check compatibility before switching a project to a new series.
+3. Press **n** to read release notes and **Esc** to return. Press **Enter** to review known pinned projects and projects that follow the global default.
+4. Press **y** to review components and disk space. Export templates and **Make global default after install** are optional. Press **y** again to queue the installation.
+
+The original editor and all pins stay in place. To move a specific project, use **l** on **Projects** after installation. If you request a new default, gdvm waits for all selected components to succeed. Cancellation or failure drops that request. A later default selection takes precedence. After a retry, use **g** on **Installed** to set the default manually.
+
 ### Manage downloads
 
 The total excludes verified cache hits and shared queue items. Allow additional space for extraction. gdvm checks the cache, editor and template destinations separately and checks space again during installation.
@@ -71,12 +80,15 @@ Press **Tab** twice from Installed. Use **/** to search names or paths, **Esc** 
 | --- | --- |
 | **r** | Enter a directory or a `project.godot` path. Check the detected project and confirm registration. |
 | **Enter** | Open with the resolved editor, review a missing editor installation, choose an editor if none is configured, or locate a missing project (**L** also locates it). |
+| **g** | Run the game directly in its own folder using the resolved engine. Use **Enter** to set up a missing editor. |
 | **w** | Open once with a different installed editor. Pins and the global default stay unchanged. |
 | **l** / **u** | Choose and confirm a pin at the project root, or remove just that root’s pin. |
 | **t** | Install or compare export templates for the resolved official editor. |
 | **o** / **P** | Open the directory in the system file manager or inspect full paths. |
 | **R** | Register a missing custom editor, including one with an official-looking ID. |
 | **d** | Forget and exclude this path from discovery. Register again with **r** to restore it. Files and Godot’s list stay unchanged. |
+
+**Last GDVM launch** shows the most recent successful editor or game start for that registered project, in UTC. It stays **Unknown** until gdvm sees a clean exit or the process passes its three-second startup check. Quitting gdvm before either event leaves the time unchanged. Discovery, cancelled setup and failed starts leave history unchanged. History is local to the canonical project path in `~/.gdvm/projects.toml`. Forgetting a project removes its history.
 
 Resolution starts at the selected project’s root, follows the nearest parent pin, then uses the global default if there is no pin. Removing a root pin can reveal a parent pin. Compatibility hints can trigger a warning about a major/minor difference or a .NET requirement. They never choose an exact version or write a pin.
 
@@ -103,6 +115,7 @@ In **Settings**, press **j**. Use **Tab** and **Space** for discovery preference
 | **↑** / **↓** | Select a row and update the inspector. You can also click a row or use the mouse wheel. |
 | **PgUp** / **PgDn** | Move one page at a time. |
 | **Home** / **End** | Jump to the first or last matching build. |
+| **n** | Read cached release notes on Available Releases. Scroll with **↑** / **↓** or **PgUp** / **PgDn**. Press **b** to open the GitHub release page in a browser. Older caches may lack notes until you refresh with **f**. |
 | **p** | Switch between Stable, RC (release candidate), and Beta. The tab count covers both editions of the selected channel. |
 | **P** (Shift+p) | Show full editor, template, and pin paths. Scroll with **↑** and **↓**. |
 | **Esc** | Dismiss a notification or clear the search and edition filters. |
@@ -135,6 +148,7 @@ Commit `.godot-version` to share the pin with your team. Each developer needs to
 
 | On the Installed tab | What happens |
 | --- | --- |
+| **U** · Updates | Review matching releases, read notes and install a new editor side by side. |
 | **j** · Pinned projects | Inspect known local and inherited pins and jump to a project. A **+** indicates partial results. Default-only users are excluded. |
 | **f** · Refresh | Rescan the library after restoring a manifest, editor or template directory. |
 | **t** · Export templates | Review a download to install missing templates or compare existing files with an official archive. |

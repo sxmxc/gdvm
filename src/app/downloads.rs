@@ -130,12 +130,18 @@ struct Worker {
     rx: mpsc::Receiver<Progress>,
     task: JoinHandle<Result<(Entry, Option<u64>)>>,
 }
+struct DefaultRequest {
+    waiting_for: Option<u64>,
+    previous: Option<String>,
+    id: String,
+}
 #[derive(Default)]
 pub struct Downloads {
     pub items: Vec<Item>,
     pub selected: Option<u64>,
     next: u64,
     worker: Option<Worker>,
+    default_request: Option<DefaultRequest>,
     launches: Vec<(u64, Project)>,
 }
 impl Downloads {
@@ -274,6 +280,17 @@ impl Downloads {
                 _ => (),
             }
         }
+        if let Some(request) = &mut self.default_request
+            && request
+                .waiting_for
+                .is_some_and(|key| affected.contains(&key))
+        {
+            match state {
+                Installed => request.waiting_for = None,
+                Cancelled | Failed => self.default_request = None,
+                _ => (),
+            }
+        }
         let mut projects = vec![];
         if state != Queued {
             self.launches.retain(|(k, p)| {
@@ -376,6 +393,13 @@ impl App {
                     .add(&self.paths, id, true, p.template_target, last),
             );
         }
+        if self.updates.target.take().as_ref() == Some(id) && self.updates.make_default {
+            self.downloads.default_request = Some(DefaultRequest {
+                waiting_for: last,
+                previous: self.global.clone(),
+                id: id.clone(),
+            });
+        }
         if let Some(p) = &self.setup {
             self.followups.retain(|(old, _)| old.path != p.path);
             self.downloads
@@ -399,6 +423,25 @@ impl App {
             self.report(format!("{id} · Queued · [D] Downloads"), false);
         }
         self.setup = None;
+    }
+    pub(super) fn default_job(&mut self) -> Option<Job> {
+        if self
+            .downloads
+            .default_request
+            .as_ref()?
+            .waiting_for
+            .is_some()
+        {
+            return None;
+        }
+        let request = self.downloads.default_request.take()?;
+        Some(Job::UpdateDefault {
+            id: request.id,
+            previous: request.previous,
+        })
+    }
+    pub(super) fn cancel_default(&mut self) {
+        self.downloads.default_request = None;
     }
     pub fn cancel_launch(&mut self, path: &std::path::Path) {
         let before = self.followups.len();

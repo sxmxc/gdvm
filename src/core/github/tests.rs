@@ -203,3 +203,27 @@ async fn lookup_distinguishes_network_errors_from_missing_tags() -> Result<()> {
     }
     Ok(())
 }
+
+#[tokio::test]
+async fn release_notes_survive_cache_and_use_official_pages_only() -> Result<()> {
+    let (_tmp, paths) = fixture()?;
+    let tag = "4.6-rc2";
+    let mut row = release_json(tag, &["", "-mono"]);
+    row["name"] = json!("Test release");
+    row["body"] = json!("First line\r\nSecond line\u{1b}[32m");
+    row["published_at"] = json!("2026-12-11T10:00:00Z");
+    row["html_url"] = json!("file:///untrusted");
+    let api = server(vec![(page(1), 200, None, json!([row]))])?;
+    catalog(&paths, Channel::Rc, true, &api, source(true).1).await?;
+    let cached = cached_catalog(&paths, Channel::Rc).unwrap();
+    let notes = cached.notes("4.6-rc2-mono");
+    let text = notes.text(tag);
+    assert!(text.contains("Test release · 2026-12-11"));
+    assert!(text.contains("First line\nSecond line"));
+    assert!(!text.contains('\u{1b}'));
+    assert_eq!(
+        notes.page(tag).as_deref(),
+        Some("https://github.com/godotengine/godot-builds/releases/tag/4.6-rc2")
+    );
+    Ok(())
+}

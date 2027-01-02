@@ -92,6 +92,7 @@ fn help(page: Page) -> String {
             "↑↓ PgUp PgDn Home End   Select a project",
             "/  Esc       Search name or path / reset",
             "Enter        Open, locate or review missing editor",
+            "g            Run game with the resolved engine",
             "w / o        Open with another editor once / open folder",
             "l / u        Change project pin / remove local pin",
             "t / P        Templates / full paths",
@@ -112,6 +113,7 @@ fn help(page: Page) -> String {
             let mut rows = if page == Page::Available {
                 vec![
                     "Enter / i    Review download or launch installed editor",
+                    "n            Release notes · b opens GitHub",
                     "p / f        Change channel / refresh releases",
                 ]
             } else {
@@ -119,6 +121,7 @@ fn help(page: Page) -> String {
                     "Enter / o    Launch selected editor once",
                     "r / d        Register / delete or unregister",
                     "j            View pinned projects",
+                    "U            Check for updates · n for release notes",
                 ]
             };
             rows.extend([
@@ -161,6 +164,21 @@ impl Dialog {
         let build = app.entry(id).and_then(|e| e.build.as_ref());
         let pin = app.paths.cwd.join(".godot-version");
         match self.kind {
+            Modal::Notes => ("Release notes", app.updates.notes.clone(), "Close"),
+            Modal::Updates => (
+                "Available updates",
+                String::new(),
+                if app.candidates(id).is_empty() {
+                    ""
+                } else {
+                    "Review update"
+                },
+            ),
+            Modal::ReviewUpdate => (
+                "Review side-by-side update",
+                app.update_review(),
+                "Choose components",
+            ),
             Modal::Help => ("Keyboard shortcuts", help(app.page), "Close"),
             Modal::Register => ("Register custom build", String::new(), "Register"),
             Modal::Filter => (
@@ -304,6 +322,10 @@ impl Dialog {
                     p.meta.name,
                     p.path.display()
                 );
+                info.push_str(&format!(
+                    "\n\nLast launch through GDVM · {}",
+                    app.last_launch(p)
+                ));
                 if let Some(e) = &p.error {
                     info.push_str(&format!("\n{e}"))
                 }
@@ -456,6 +478,7 @@ impl Dialog {
             | Modal::ProjectPin
             | Modal::ProjectUnpin
             | Modal::OpenWarning
+            | Modal::RunWarning
             | Modal::OverrideWarning => {
                 let p = app.projects.subject.as_ref().unwrap();
                 let name = &p.meta.name;
@@ -513,6 +536,13 @@ impl Dialog {
                             "Unpin",
                         )
                     }
+                    Modal::RunWarning => (
+                        "Compatibility warning",
+                        format!(
+                            "{name}\n{warning}\n\nRun game with {new}? Version pins will stay unchanged."
+                        ),
+                        "Run anyway",
+                    ),
                     _ => (
                         "Compatibility warning",
                         format!(
@@ -589,6 +619,7 @@ impl Component<App, Msg> for Dialog {
         if matches!(
             self.kind,
             Modal::Downloads
+                | Modal::Updates
                 | Modal::Discovery
                 | Modal::ChoosePin
                 | Modal::OpenWith
@@ -599,7 +630,10 @@ impl Component<App, Msg> for Dialog {
             management::install(ctx, content)
         } else if fields.is_empty() {
             let lines = super::wrap_lines(&description, content.width as usize);
-            let max = lines.len().saturating_sub(content.height as usize) as u16;
+            let max = lines
+                .len()
+                .saturating_sub(content.height as usize)
+                .min(u16::MAX as usize) as u16;
             self.max_scroll = max;
             if max > 0 {
                 ctx.paint_widget(Paragraph::new("↑/↓ Scroll for full details").bold(), hint);
@@ -665,6 +699,14 @@ impl Component<App, Msg> for Dialog {
             dialog_button(ctx, "close", submit, 'x', buttons);
             return;
         }
+        if self.kind == Modal::Notes {
+            let [browser, close] = Layout::horizontal([Fill(1); 2]).areas(buttons);
+            if ctx.state().updates.url.is_some() {
+                management::command(ctx, 'b', "[b] Open in browser", browser);
+            }
+            dialog_button(ctx, "close", "Close", 'x', close);
+            return;
+        }
         if matches!(self.kind, Modal::Help | Modal::Paths) {
             dialog_button(ctx, "close", "Close", 'x', buttons);
             return;
@@ -704,6 +746,12 @@ impl Component<App, Msg> for Dialog {
         let Event::Key(key) = event else {
             return EventResult::Ignored;
         };
+        if self.kind == Modal::Notes && key.code == KeyCode::Char('b') {
+            return EventResult::Emit(Msg::DialogAction('b'));
+        }
+        if self.kind == Modal::Updates && key.code == KeyCode::Char('n') {
+            return EventResult::Emit(Msg::DialogAction('n'));
+        }
         if self.kind == Modal::Help && key.code == KeyCode::Char('D') {
             return EventResult::Emit(Msg::DialogAction('D'));
         }
@@ -711,6 +759,12 @@ impl Component<App, Msg> for Dialog {
             return EventResult::Emit(msg);
         }
         match key.code {
+            KeyCode::PageDown => EventResult::Emit(Msg::ScrollDialog(
+                app.dialog_scroll.saturating_add(8).min(self.max_scroll),
+            )),
+            KeyCode::PageUp => {
+                EventResult::Emit(Msg::ScrollDialog(app.dialog_scroll.saturating_sub(8)))
+            }
             KeyCode::Up => EventResult::Emit(Msg::ScrollDialog(
                 app.dialog_scroll.min(self.max_scroll).saturating_sub(1),
             )),

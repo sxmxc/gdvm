@@ -10,6 +10,7 @@ import sys
 import tempfile
 import threading
 import time
+import tomllib
 import zipfile
 
 
@@ -29,7 +30,10 @@ def archive(files):
 def smoke(binary, home, captures):
     gdvm = home / ".gdvm"
     games = home / "Games"
-    editor = '#!/bin/sh\ntest "$1" = --editor || exit 1\npwd >> launched\n'
+    browser = home / "bin/xdg-open"
+    put(browser, '#!/bin/sh\necho "$1" > "$HOME/browser-url"\n')
+    browser.chmod(0o700)
+    editor = '#!/bin/sh\nif [ "$#" = 0 ]; then pwd > ran; exit; fi\ntest "$1" = --editor || exit 1\npwd >> launched\n'
     for build in ["4.4.1-stable", "4.5-stable", "4.5-stable-mono"]:
         directory = gdvm / "versions" / build
         exe = directory / "engine/Godot"
@@ -84,7 +88,9 @@ def smoke(binary, home, captures):
     url = f"http://127.0.0.1:{http.server_port}/"
     releases = []
     for tag in ["4.6-stable", "4.5.1-stable", "4.5-stable", "4.4.1-stable"]:
-        row = {"tag_name": tag, "assets": []}
+        row = {"tag_name": tag, "assets": [], "name": "Godot " + tag,
+               "published_at": "2026-01-02T01:02:03Z",
+               "body": "Fixture change log\n" + "More details\n" * 20 + "End of notes"}
         sums = ""
         for mono in ["", "mono_"]:
             prefix = f"Godot_v{tag}_{mono}"
@@ -136,7 +142,7 @@ def smoke(binary, home, captures):
     def start(cwd=None):
         tmux("new-session", "-d", "-x", "120", "-y", "28", "-c", str(cwd or games / "Harbor"),
              shlex.join(["env", "-i", f"HOME={home}", "LANG=C.UTF-8", "TERM=tmux-256color",
-                         "PATH=/usr/bin:/bin", str(binary)]))
+                         f"PATH={home}/bin:/usr/bin:/bin", str(binary)]))
         wait("Launch")
         time.sleep(.25)
 
@@ -157,6 +163,14 @@ def smoke(binary, home, captures):
         keys("Escape", "Tab")
         wait("4.6-stable")
         snap("available")
+        keys("n")
+        wait("Fixture change log")
+        snap("notes")
+        keys("PageDown", "PageDown")
+        wait("End of notes")
+        keys("b")
+        wait("browser request", lambda: (home / "browser-url").exists())
+        assert (home / "browser-url").read_text().strip() == "https://github.com/godotengine/godot/releases/tag/4.6-stable"
         keys("Enter")
         wait("Total download")
         keys("Tab", "Tab", "Space")
@@ -289,10 +303,37 @@ def smoke(binary, home, captures):
         start(home)
         keys("Tab", "Tab", "Home")
         wait("Amber Sky")
+        keys("g")
+        wait("game launch", lambda: (manual / "ran").exists())
+        assert (manual / "ran").read_text().strip() == str(manual)
+        wait("UTC")
+        snap("last-launch")
         keys("w", "End", "Enter")
         wait("manual launch", lambda: (manual / "launched").exists())
         assert (manual / ".godot-version").read_text().strip() == "4.4.1-stable"
         assert (manual / "launched").read_text().strip() == str(manual)
+        quit()
+
+        start(home)
+        keys("Home", "U")
+        wait("Available updates")
+        snap("updates")
+        keys("n")
+        wait("Fixture change log")
+        keys("Escape", "Enter")
+        wait("Keep both editors")
+        wait("Amber Sky")
+        snap("review-update")
+        keys("y")
+        wait("Make global default")
+        snap("update-components")
+        assert "[ ] Make global default" in frame()
+        keys("Tab", "Tab", "Tab", "Space")
+        wait("[x] Make global default")
+        keys("y")
+        wait("new default", lambda: tomllib.loads((gdvm / "config.toml").read_text())["default"] == "4.6-stable")
+        assert (gdvm / "versions/4.4.1-stable/engine/Godot").exists()
+        assert (manual / ".godot-version").read_text().strip() == "4.4.1-stable"
         quit()
     finally:
         gate.set()
@@ -304,4 +345,4 @@ def smoke(binary, home, captures):
 if __name__ == "__main__":
     with tempfile.TemporaryDirectory() as tmp:
         smoke(Path(sys.argv[1]).resolve(), Path(tmp), Path(sys.argv[2]) if len(sys.argv) > 2 else None)
-    print("Project discovery, shared setup, retry, cancellation and shutdown passed")
+    print("Projects, game launches, downloads, release notes and side-by-side updates passed")

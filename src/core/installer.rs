@@ -513,6 +513,7 @@ mod tests {
             browser_download_url: format!("https://example.invalid/{name}"),
         });
         let release = github::Release {
+            notes: Default::default(),
             tag_name: id.into(),
             assets: assets.into(),
         };

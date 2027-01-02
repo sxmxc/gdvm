@@ -3,13 +3,14 @@ use anyhow::{Context, Result, bail, ensure};
 use reqwest::Client;
 use serde::{Deserialize, Serialize};
 use std::{
+    collections::HashMap,
     fs,
     time::{Duration, SystemTime},
 };
 
 const BUILDS: &str = "https://api.github.com/repos/godotengine/godot-builds/releases";
 
-#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash, Serialize, Deserialize)]
 #[serde(rename_all = "lowercase")]
 pub enum Channel {
     #[default]
@@ -19,6 +20,11 @@ pub enum Channel {
 }
 
 impl Channel {
+    pub fn for_id(id: &str) -> Option<Self> {
+        Self::ALL
+            .into_iter()
+            .find(|c| c.label().eq_ignore_ascii_case(channel(id)))
+    }
     pub const ALL: [Self; 3] = [Self::Stable, Self::Rc, Self::Beta];
     pub fn label(self) -> &'static str {
         match self {
@@ -47,6 +53,55 @@ const API: &str = "https://api.github.com/repos/godotengine/godot/releases";
 pub struct Release {
     pub tag_name: String,
     pub assets: Vec<Asset>,
+    #[serde(flatten)]
+    pub notes: Notes,
+}
+
+#[derive(Clone, Default, Deserialize, Serialize)]
+pub struct Notes {
+    pub name: Option<String>,
+    pub published_at: Option<String>,
+    pub body: Option<String>,
+    pub html_url: Option<String>,
+}
+
+impl Notes {
+    // Never pass arbitrary cached text to the system URL handler.
+    pub fn page(&self, id: &str) -> Option<String> {
+        let tag = id.strip_suffix("-mono").unwrap_or(id);
+        Channel::for_id(tag)?;
+        let builds = format!("https://github.com/godotengine/godot-builds/releases/tag/{tag}");
+        if preview(tag) || self.html_url.as_ref() == Some(&builds) {
+            Some(builds)
+        } else {
+            Some(format!(
+                "https://github.com/godotengine/godot/releases/tag/{tag}"
+            ))
+        }
+    }
+    pub fn text(&self, id: &str) -> String {
+        let title = self
+            .name
+            .as_deref()
+            .filter(|s| !s.trim().is_empty())
+            .unwrap_or(id);
+        let date = self
+            .published_at
+            .as_deref()
+            .unwrap_or("Publication date unknown");
+        let body = self
+            .body
+            .as_deref()
+            .filter(|s| !s.trim().is_empty())
+            .unwrap_or("No release notes in this catalog. Refresh with [f] or open GitHub.");
+        format!(
+            "{title} · {date}\n{}\n\n{body}",
+            self.page(id).unwrap_or_default()
+        )
+        .chars()
+        .filter(|c| !c.is_control() || *c == '\n')
+        .collect()
+    }
 }
 #[derive(Deserialize, Serialize)]
 pub struct Asset {
@@ -224,7 +279,27 @@ async fn lookup_at(paths: &Paths, id: &str, api: &str, client: &Client) -> Resul
     }
 }
 
+pub fn cached_catalog(paths: &Paths, selected: Channel) -> Option<Catalog> {
+    let (pages, time) =
+        cached::<Pages>(&paths.cache().join(source(selected != Channel::Stable).1))?;
+    let incomplete = pages.incomplete();
+    filtered(selected, pages.releases(), time, None, incomplete).ok()
+}
+
+impl Catalog {
+    pub fn stale(&self) -> bool {
+        self.warning.is_some() || self.incomplete || !fresh(self.timestamp)
+    }
+    pub fn notes(&self, id: &str) -> Notes {
+        self.notes
+            .get(id.strip_suffix("-mono").unwrap_or(id))
+            .cloned()
+            .unwrap_or_default()
+    }
+}
+
 pub struct Catalog {
+    pub notes: HashMap<String, Notes>,
     pub ids: Vec<String>,
     pub timestamp: SystemTime,
     pub warning: Option<String>,
@@ -339,6 +414,7 @@ fn filtered(
     incomplete: bool,
 ) -> Result<Catalog> {
     let mut ids = Vec::new();
+    let mut notes = HashMap::new();
     for r in releases {
         if r.tag_name.ends_with("-mono")
             || !channel(&r.tag_name).eq_ignore_ascii_case(selected.label())
@@ -350,11 +426,13 @@ fn filtered(
                 ids.push(id)
             }
         }
+        notes.insert(r.tag_name, r.notes);
     }
     ids.sort_by(|a, b| super::version::compare(a, b, true));
     ids.dedup();
     Ok(Catalog {
         ids,
+        notes,
         timestamp,
         warning,
         incomplete,

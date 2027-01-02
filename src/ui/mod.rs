@@ -743,10 +743,16 @@ fn inspector(ctx: &mut Surface<'_>, app: &App, id: &str, area: Rect) {
     }
     ctx.paint_widget(Paragraph::new(meta), details);
     inspector_paths(ctx, app, id, paths);
-    ctx.paint_widget(
-        Paragraph::new("─".repeat(divider.width as usize)).fg(ui.controls.border),
-        divider,
-    );
+    if app.page == Page::Available {
+        action(ctx, 'n', "[n] Release notes", divider, busy);
+    } else if app.update_channel(id).is_some() {
+        action(ctx, 'U', &app.update_summary(id), divider, busy);
+    } else {
+        ctx.paint_widget(
+            Paragraph::new("─".repeat(divider.width as usize)).fg(ui.controls.border),
+            divider,
+        );
+    }
     if let Some(phase) = stage {
         ctx.paint_widget(
             Paragraph::new(phase)
@@ -822,6 +828,8 @@ fn footer(f: &mut Frame, app: &App, area: Rect) {
     let ui = Theme::new(app.theme());
     let busy = app.progress.is_some();
     let hints = match app.modal {
+        Some(Modal::Notes) => "[↑↓] Scroll   [b] Browser   [Esc] Back".into(),
+        Some(Modal::Updates) => "[↑↓] Select   [Enter] Review   [n] Notes   [f] Refresh".into(),
         Some(Modal::Downloads) => "[↑↓] Select   [PgUp/PgDn] Details   [Esc] Close".into(),
         Some(Modal::Discovery) => {
             "[Space] Toggle   [↑↓] Directory   [Tab] Focus   [Esc] Back".into()

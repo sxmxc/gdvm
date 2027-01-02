@@ -11,7 +11,15 @@ use std::{
 const STARTUP: Duration = Duration::from_secs(3);
 const TAIL: usize = 1024;
 
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub enum Mode {
+    Editor,
+    OpenWith,
+    Game,
+}
+
 pub struct Editor {
+    pub pending_launch: Option<(PathBuf, i64)>,
     pub id: String,
     binary: PathBuf,
     child: Child,
@@ -69,9 +77,14 @@ impl Paths {
             .find(|dir| dir.join("project.godot").is_file())
     }
     pub fn launch(&self, id: &str) -> Result<Editor> {
-        self.launch_at(id, self.nearest_project())
+        self.launch_at(id, self.nearest_project(), Mode::Editor)
     }
-    pub fn launch_at(&self, id: &str, project: Option<&std::path::Path>) -> Result<Editor> {
+    pub fn launch_at(
+        &self,
+        id: &str,
+        project: Option<&std::path::Path>,
+        mode: Mode,
+    ) -> Result<Editor> {
         let build = self.load(id)?;
         build
             .check_binary()
@@ -82,7 +95,10 @@ impl Paths {
                 project.join("project.godot").is_file(),
                 "Project no longer available"
             );
-            command.current_dir(project).arg("--editor");
+            command.current_dir(project);
+            if mode != Mode::Game {
+                command.arg("--editor");
+            }
         } else {
             command.current_dir(&self.cwd).arg("--project-manager");
         }
@@ -100,6 +116,9 @@ impl Paths {
             .with_context(|| format!("Could not start {}", build.binary.display()))?;
         Ok(Editor {
             id: id.into(),
+            pending_launch: project
+                .and_then(|p| p.canonicalize().ok())
+                .map(|path| (path, time::OffsetDateTime::now_utc().unix_timestamp())),
             binary: build.binary,
             child,
             started: Instant::now(),

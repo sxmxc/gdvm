@@ -608,7 +608,7 @@ dependencies = [
 
 [[package]]
 name = "gdvm"
-version = "0.6.0"
+version = "0.7.0"
 dependencies = [
  "anyhow",
  "clap",
@@ -624,6 +624,7 @@ dependencies = [
  "sha2",
  "tempfile",
  "throbber-widgets-tui",
+ "time",
  "tokio",
  "toml",
  "windows-sys 0.101.0",

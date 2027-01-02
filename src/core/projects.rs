@@ -72,6 +72,8 @@ pub struct Registration {
     pub path: PathBuf,
     #[serde(default)]
     pub manual: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub last_launch: Option<i64>,
     #[serde(default)]
     godot: bool,
     #[serde(default)]
@@ -466,6 +468,7 @@ impl Scan {
                 continue;
             }
             let existing = registry.add(&path);
+            existing.last_launch = existing.last_launch.max(record.last_launch);
             existing.manual |= record.manual;
             existing.godot |= record.godot;
             for root in record.roots {
