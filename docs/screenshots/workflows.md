@@ -26,13 +26,17 @@ Avalon and three other projects need the same missing editor. Café Racer uses .
 
 Borealis opens as soon as the editor is ready. Avalon waits for templates. [Activity shows the two cancelled launches](cancelled-launch.png) after Cirrus was forgotten and Delta’s pin changed.
 
-The test server deliberately returns HTTP 503 for the next editor. Retry starts a fresh request. The quit dialog gives focus to continuing the download.
+The test server interrupts the next editor download. Retry resumes the verified range request. The quit dialog gives focus to continuing the download.
 
 | Failed operation | Retry in progress |
 | --- | --- |
 | [![Failure detail](failed.png)](failed.png) | [![Retry](retry.png)](retry.png) |
 
 ![Quit with pending work](quit.png)
+
+## Layouts
+
+Compare [Split](split.png) and [Stacked](stacked.png) with Café Racer selected. The [command palette](palette.png) shows actions for the selected project. Preview [Split](settings.png) or [Stacked](stacked-settings.png) in Settings → Appearance.
 
 ## Terminal sizes
 

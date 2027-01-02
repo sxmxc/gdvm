@@ -301,6 +301,7 @@ impl Catalog {
 }
 
 pub struct Catalog {
+    pub sizes: HashMap<String, [Option<u64>; 2]>,
     pub notes: HashMap<String, Notes>,
     pub ids: Vec<String>,
     pub timestamp: SystemTime,
@@ -415,6 +416,7 @@ fn filtered(
     warning: Option<String>,
     incomplete: bool,
 ) -> Result<Catalog> {
+    let mut sizes = HashMap::new();
     let mut ids = Vec::new();
     let mut notes = HashMap::new();
     for r in releases {
@@ -424,7 +426,9 @@ fn filtered(
             continue;
         }
         for id in [r.tag_name.clone(), format!("{}-mono", r.tag_name)] {
-            if r.asset(&filename(&id, false)?).is_ok() {
+            if let Ok(editor) = r.metadata(&filename(&id, false)?) {
+                let export = r.metadata(&filename(&id, true)?).ok();
+                sizes.insert(id.clone(), [editor.size, export.and_then(|a| a.size)]);
                 ids.push(id)
             }
         }
@@ -433,6 +437,7 @@ fn filtered(
     ids.sort_by(|a, b| super::version::compare(a, b, true));
     ids.dedup();
     Ok(Catalog {
+        sizes,
         ids,
         notes,
         timestamp,

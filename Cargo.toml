@@ -1,6 +1,6 @@
 [package]
 name = "gdvm"
-version = "0.9.0"
+version = "0.10.0"
 edition = "2024"
 repository = "https://github.com/sxmxc/gdvm"
 description = "Godot version and export template manager"
@@ -8,7 +8,7 @@ description = "Godot version and export template manager"
 [dependencies]
 crossterm = "0.29.0"
 ratatui = { version = "0.30.2", default-features = false, features = ["layout-cache", "std", "crossterm"] }
-ratcn = { version = "0.2.0", features = ["crossterm"] }
+ratcn = { version = "0.3.0", features = ["crossterm"] }
 throbber-widgets-tui = "0.11.1"
 anyhow = "1"
 clap = { version = "4", features = ["derive"] }

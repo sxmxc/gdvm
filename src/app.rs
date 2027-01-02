@@ -1,7 +1,7 @@
 pub mod downloads;
 mod job;
 pub mod library;
-mod palette;
+pub mod palette;
 mod projects;
 pub mod settings;
 mod updates;
@@ -13,7 +13,7 @@ use crate::{
         installer::Progress,
         launch::Mode,
         library::Entry,
-        paths::{Paths, PinReferences, ThemeChoice},
+        paths::{LayoutChoice, Paths, PinReferences, ThemeChoice},
         projects::Project,
         templates::TemplateStatus,
     },
@@ -89,6 +89,7 @@ pub enum Modal {
     Cleanup,
     Criteria,
     Palette,
+    Global,
     Help,
     Notes,
     Updates,
@@ -125,6 +126,7 @@ impl Modal {
             Self::Delete
                 | Self::Cleanup
                 | Self::Clear
+                | Self::Global
                 | Self::Conflict
                 | Self::Pin
                 | Self::Unpin
@@ -150,6 +152,14 @@ pub enum Msg {
     Tab(Page),
     Action(char),
     Setting(usize, InputState),
+    Category(usize),
+    CategoryCursor(usize),
+    Picker(Option<&'static str>),
+    Cursor(usize),
+    Layout(usize),
+    Menu(bool),
+    MenuCursor(char),
+    Execute(char),
     Channel(usize),
     Theme(usize),
     Command(bool),
@@ -228,6 +238,9 @@ pub struct App {
     pub local: Option<String>,
     pub cache: u64,
     pub focus: FocusState,
+    pub menu: bool,
+    pub menu_cursor: Option<char>,
+    pub install_paths: bool,
     pub modals: ModalState,
     pub modal: Option<Modal>,
     pub inputs: [InputState; 3],
@@ -287,6 +300,9 @@ impl App {
             local: None,
             cache: 0,
             focus: FocusState::intent(["builds"]),
+            menu: false,
+            menu_cursor: None,
+            install_paths: false,
             modals: Default::default(),
             modal: None,
             inputs: Default::default(),
@@ -317,11 +333,10 @@ impl App {
         app
     }
     pub fn theme(&self) -> ThemeChoice {
-        if self.page == Page::Settings {
-            self.form.theme
-        } else {
-            self.paths.settings.theme
-        }
+        self.form.theme
+    }
+    pub fn stacked(&self) -> bool {
+        self.form.layout == LayoutChoice::Stacked
     }
     pub fn filter(&self) -> &Filter {
         &self.filters[self.page as usize]
@@ -417,8 +432,24 @@ impl App {
                 .iter()
                 .any(|id| self.focus.contains_path([*id]))
     }
-    pub fn settings_traversal(&self) -> bool {
-        self.page == Page::Settings && !self.focus.contains_path(["channel"])
+    fn settings_focus(&mut self) {
+        self.focus = FocusState::intent([settings::CONTROLS[self.form.category][0]]);
+    }
+    fn traverse_settings(&mut self, forward: bool) {
+        let mut fields = vec!["categories"];
+        fields.extend_from_slice(settings::CONTROLS[self.form.category]);
+        if self.progress.is_none() {
+            fields.push("s");
+        }
+        if self.form.dirty(&self.paths) {
+            fields.push("d");
+        }
+        let at = fields
+            .iter()
+            .position(|id| self.focus.contains_path([*id]))
+            .unwrap_or(0);
+        let step = if forward { 1 } else { fields.len() - 1 };
+        self.focus = FocusState::intent([fields[(at + step) % fields.len()]]);
     }
     pub fn stage(&self, id: &str) -> Option<&'static str> {
         match self.active.as_ref()? {
@@ -515,6 +546,7 @@ impl App {
         self.ids().get(self.row).copied()
     }
     fn open(&mut self, modal: Modal) {
+        self.install_paths = false;
         self.notice = None;
         self.inputs = Default::default();
         self.dialog_error = None;
@@ -895,6 +927,32 @@ impl App {
     fn update(&mut self, msg: Msg) -> Option<Job> {
         match msg {
             Msg::Focus(f) => self.focus = f,
+            Msg::Menu(open) => {
+                self.menu = open;
+                self.menu_cursor = None;
+                self.focus = FocusState::intent([if open { "actions" } else { "builds" }]);
+            }
+            Msg::MenuCursor(key) => self.menu_cursor = Some(key),
+            Msg::Execute(key) => return self.execute_command(key),
+            Msg::CategoryCursor(i) => self.form.category = i,
+            Msg::Category(i) => {
+                self.form.category = i;
+                self.form.picker = None;
+                self.settings_focus();
+            }
+            Msg::Picker(id) => {
+                self.form.picker = id;
+                self.form.cursor = match id {
+                    Some("theme") => self.form.theme as usize,
+                    Some("channel") => self.form.channel as usize,
+                    _ => self.form.layout as usize,
+                }
+            }
+            Msg::Cursor(i) => self.form.cursor = i,
+            Msg::Layout(i) => {
+                self.form.layout = [LayoutChoice::Split, LayoutChoice::Stacked][i];
+                self.form.picker = None;
+            }
             Msg::Choice(row) => {
                 if matches!(
                     self.modal,
@@ -933,6 +991,7 @@ impl App {
                 _ => (),
             },
             Msg::DialogAction(c) => match self.modal {
+                Some(Modal::Download) if c == 'P' => self.install_paths ^= true,
                 Some(Modal::Delete)
                     if self.references.is_some()
                         && self.components().any(|p| p.kind.key() == c) =>
@@ -988,11 +1047,13 @@ impl App {
                 self.positions[self.page as usize] =
                     (self.selected().map(str::to_owned), self.row, self.scroll);
                 self.page = tab;
-                self.focus = if tab == Page::Settings {
-                    FocusState::intent(["channel"])
+                self.form.picker = None;
+                self.menu = false;
+                if tab == Page::Settings {
+                    self.settings_focus()
                 } else {
-                    FocusState::intent(["builds"])
-                };
+                    self.focus = FocusState::intent(["builds"]);
+                }
                 let (id, row, scroll) = self.positions[tab as usize].clone();
                 self.row = row;
                 self.scroll = scroll;
@@ -1028,8 +1089,14 @@ impl App {
             }
             Msg::DiscardArchives(value) => self.form.discard_archives = value,
             Msg::Command(value) => self.form.command = value,
-            Msg::Channel(i) => self.form.channel = Channel::ALL[i],
-            Msg::Theme(i) => self.form.theme = ThemeChoice::ALL[i],
+            Msg::Channel(i) => {
+                self.form.channel = Channel::ALL[i];
+                self.form.picker = None;
+            }
+            Msg::Theme(i) => {
+                self.form.theme = ThemeChoice::ALL[i];
+                self.form.picker = None;
+            }
             Msg::Move(i, offset) => {
                 self.row = i;
                 self.scroll = offset;
@@ -1093,7 +1160,8 @@ impl App {
                     return self.review_storage();
                 }
                 if modal == Modal::Palette {
-                    return self.execute_command();
+                    let key = self.commands().get(self.view.choice)?.key;
+                    return self.execute_command(key);
                 }
                 if modal == Modal::Updates {
                     self.choose_update(false);
@@ -1173,6 +1241,12 @@ impl App {
                             local: true,
                         });
                     }
+                    Modal::Global => {
+                        return Some(Job::Select {
+                            id: self.dialog_id.clone()?,
+                            local: false,
+                        });
+                    }
                     Modal::Unpin => return Some(Job::Unpin),
                     Modal::Download => self.enqueue(),
                     Modal::Quit => self.shutdown(),
@@ -1220,7 +1294,7 @@ impl App {
                     .set_limit(self.paths.settings.download_limit_kib);
                 self.channel = self.form.channel;
                 self.form = settings::Form::new(&self.paths);
-                self.focus = FocusState::intent(["channel"]);
+                self.settings_focus();
                 self.reset_catalog();
                 if directories_changed {
                     self.updates = Default::default();
@@ -1244,6 +1318,11 @@ impl App {
                     self.form.error = Some((field.0, e.root_cause().to_string()));
                 }
                 if let Some((field, _)) = &self.form.error {
+                    self.form.category = match *field {
+                        4 => 3,
+                        3 => 4,
+                        _ => 2,
+                    };
                     self.focus = FocusState::intent([settings::FIELDS[*field]]);
                     self.log(format!("ERROR  Save settings · {e:#}"));
                 } else {
@@ -1259,6 +1338,9 @@ impl App {
                 return self.update(Msg::Tab(
                     self.page.next(matches!(key, KeyCode::Right | KeyCode::Tab)),
                 ));
+            }
+            KeyCode::Char(' ') if self.page != Page::Settings && self.selected().is_some() => {
+                return self.update(Msg::Menu(true));
             }
             KeyCode::Char('?') => {
                 self.open(Modal::Help);
@@ -1317,8 +1399,11 @@ impl App {
                     }
                     KeyCode::Char('d') => {
                         self.form = settings::Form::new(&self.paths);
-                        self.focus = FocusState::intent(["channel"]);
+                        self.settings_focus();
                         self.notice = None;
+                    }
+                    KeyCode::Char(c @ '1'..='6') => {
+                        return self.update(Msg::Category((c as u8 - b'1') as usize));
                     }
                     KeyCode::Char('j') => {
                         self.projects.choice = 0;
@@ -1437,10 +1522,11 @@ impl App {
         if let Some(problem) = entry.and_then(|e| e.problem.as_ref())
             && !(key == KeyCode::Char('d') && build.is_some())
         {
-            if matches!(
-                key,
-                KeyCode::Enter | KeyCode::Char('i' | 'o' | 'g' | 'l' | 'v' | 't' | 'd')
-            ) {
+            if key == KeyCode::Enter {
+                self.open(Modal::Paths);
+                return None;
+            }
+            if matches!(key, KeyCode::Char('i' | 'o' | 'g' | 'l' | 'v' | 't' | 'd')) {
                 self.report(format!("{id} · {} · [P] Full paths", problem.label), true);
             }
             return None;
@@ -1452,7 +1538,10 @@ impl App {
             KeyCode::Char('t') if build.is_some_and(|b| !b.custom) => {
                 self.preview_download(id, true)
             }
-            KeyCode::Char('g') if installed => Some(Job::Select { id, local: false }),
+            KeyCode::Char('g') if installed => {
+                self.open(Modal::Global);
+                None
+            }
             KeyCode::Char('l') if installed => {
                 self.open(Modal::Pin);
                 None
@@ -1705,10 +1794,21 @@ pub async fn start(paths: Paths) -> Result<()> {
         {
             if app.modal.is_some() {
                 modal_navigation(&app, key);
-            } else if key.code == KeyCode::Esc && app.notice.is_some() && !app.editing() {
+            } else if key.code == KeyCode::Esc
+                && app.notice.is_some()
+                && !app.editing()
+                && !app.menu
+                && app.form.picker.is_none()
+            {
                 app.notice = None;
                 continue;
             }
+        }
+        if app.menu
+            && (app.selected().is_none() || matches!(event,CtEvent::Key(k) if k.code==KeyCode::Esc))
+        {
+            app.update(Msg::Menu(false));
+            continue;
         }
         if let Some(offset) = app.log_offset {
             if let CtEvent::Key(k) = event
@@ -1734,41 +1834,24 @@ pub async fn start(paths: Paths) -> Result<()> {
         if let CtEvent::Key(k) = event
             && k.kind != KeyEventKind::Release
             && app.modal.is_none()
+            && !app.menu
+            && app.form.picker.is_none()
         {
             if k.code == KeyCode::Char('p') && k.modifiers.contains(event::KeyModifiers::CONTROL) {
                 app.open(Modal::Palette);
                 continue;
             }
             if app.page == Page::Settings
-                && (matches!(k.code, KeyCode::Up | KeyCode::Down)
-                    || (app.settings_traversal()
-                        && matches!(k.code, KeyCode::Tab | KeyCode::BackTab)))
+                && ((matches!(k.code, KeyCode::Up | KeyCode::Down)
+                    && !app.focus.contains_path(["categories"]))
+                    || (app.editing() && matches!(k.code, KeyCode::Tab | KeyCode::BackTab)))
             {
-                let mut fields = vec!["channel", "theme"];
-                fields.extend(settings::FIELDS);
-                fields.extend(["command", "cleanup", "j"]);
-                if matches!(k.code, KeyCode::Tab | KeyCode::BackTab) && app.progress.is_none() {
-                    fields.push("s");
-                    if app.form.dirty(&app.paths) {
-                        fields.push("d");
-                    }
-                    fields.push("c");
-                }
-                let at = fields
-                    .iter()
-                    .position(|id| app.focus.contains_path([*id]))
-                    .unwrap_or(0);
-                let i = if matches!(k.code, KeyCode::Down | KeyCode::Tab) {
-                    (at + 1) % fields.len()
-                } else {
-                    (at + fields.len() - 1) % fields.len()
-                };
-                app.focus = FocusState::intent([fields[i]]);
+                app.traverse_settings(matches!(k.code, KeyCode::Down | KeyCode::Tab));
                 continue;
             }
             let editing = app.editing();
             if editing && matches!(k.code, KeyCode::Esc | KeyCode::Enter) {
-                app.focus = FocusState::intent(["channel"]);
+                app.focus = FocusState::intent(["categories"]);
                 continue;
             }
             if app.page != Page::Settings
@@ -1795,6 +1878,13 @@ pub async fn start(paths: Paths) -> Result<()> {
                 continue;
             }
             if (app.modal.is_some()
+                || app.menu
+                || (app.page == Page::Settings
+                    && !editing
+                    && matches!(
+                        k.code,
+                        KeyCode::Char('1'..='6' | 'j' | 'p' | 'x' | 't' | 'g' | 's' | 'd')
+                    ))
                 || matches!(k.code, KeyCode::Tab | KeyCode::BackTab)
                 || (!editing && matches!(k.code, KeyCode::Left | KeyCode::Right)))
                 && action.is_none()

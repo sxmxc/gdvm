@@ -1,7 +1,7 @@
 use super::*;
 
 pub struct Command {
-    key: char,
+    pub key: char,
     pub name: &'static str,
     pub reason: Option<&'static str>,
 }
@@ -17,8 +17,15 @@ impl Command {
 }
 impl App {
     pub fn commands(&self) -> Vec<Command> {
+        let query = if self.modal == Some(Modal::Palette) {
+            self.inputs[0].value().trim().to_lowercase()
+        } else {
+            String::new()
+        };
+        self.matching_commands(&query)
+    }
+    pub fn matching_commands(&self, query: &str) -> Vec<Command> {
         let mut commands = vec![];
-        let query = self.inputs[0].value().trim().to_lowercase();
         let busy = self
             .progress
             .is_some()
@@ -90,10 +97,12 @@ impl App {
                     );
                     add('j', "Show pinned projects", busy.or(select));
                 }
-                if entry.is_some() {
+                if entry.is_some_and(|e| e.problem.is_some()) {
+                    add('\n', "Review paths", busy);
+                } else if entry.is_some() {
                     add('\n', "Launch editor", working);
                 } else {
-                    add('\n', "Install editor", busy.or(select));
+                    add('\n', "Review installation", busy.or(select));
                 }
                 add('t', "Install or compare export templates", official);
                 add('v', "Verify installed files", working.or(in_use));
@@ -116,7 +125,11 @@ impl App {
                 add('r', "Register custom editor", busy);
                 add(
                     'd',
-                    "Remove or unregister editor",
+                    if build.is_some_and(|b| b.custom) {
+                        "Unregister editor"
+                    } else {
+                        "Delete managed editor"
+                    },
                     installed
                         .or(in_use)
                         .or(downloads)
@@ -140,10 +153,26 @@ impl App {
                     .choices()
                     .is_empty()
                     .then_some("Install or register an editor"));
+                let problem = p.is_some_and(|p| p.error.is_some())
+                    || id.is_some_and(|s| self.entry(s).is_some() && !self.usable(s));
                 add(
                     '\n',
-                    "Open project or review setup",
                     if p.is_some_and(|p| p.missing) {
+                        "Locate project"
+                    } else if problem {
+                        "Review paths"
+                    } else if id.is_some_and(|id| {
+                        !self.usable(id) && crate::core::github::channel(id) == "CUSTOM"
+                    }) {
+                        "Register custom editor"
+                    } else if id.is_none() {
+                        "Choose editor"
+                    } else if ready.is_some() {
+                        "Review setup"
+                    } else {
+                        "Open in editor"
+                    },
+                    if problem || p.is_some_and(|p| p.missing) {
                         selected
                     } else if id.is_none() {
                         choices
@@ -170,8 +199,8 @@ impl App {
                         .then_some("Requires an official build")),
                 );
                 add('o', "Set working directory", present);
-                if self.desktop.is_some() {
-                    add('O', "Open project folder in file manager", present);
+                if let Some(desktop) = self.desktop {
+                    add('O', desktop.label(), present);
                 }
                 add('P', "Show full paths", selected);
                 add(
@@ -192,6 +221,7 @@ impl App {
                 add('d', "Forget project", selected);
             }
             Page::Settings => {
+                add('1', "Appearance · layout and theme", None);
                 add('j', "Project discovery settings", None);
                 add('p', "Cycle default channel", None);
                 add('t', "Preview next theme", None);
@@ -211,14 +241,36 @@ impl App {
         add('?', "Keyboard shortcuts", None);
         add('\t', "Switch to next tab", None);
         add('q', "Quit gdvm", None);
+        let order = self.item_keys();
+        commands.sort_by_key(|c| {
+            (
+                c.reason.is_some(),
+                order
+                    .iter()
+                    .position(|k| *k == c.key)
+                    .unwrap_or(order.len()),
+            )
+        });
         commands
     }
-    pub(super) fn execute_command(&mut self) -> Option<Job> {
-        let command = self.commands().into_iter().nth(self.view.choice)?;
+    pub fn item_keys(&self) -> &'static [char] {
+        match self.page {
+            Page::Projects => &['\n', 'g', 'w', 'l', 'u', 'o', 'O', 'P', 't', 'L', 'R', 'd'],
+            Page::Installed => &['\n', 't', 'U', '*', 'j', 'P', 'v', 'g', 'l', 'u', 'd'],
+            Page::Available => &['\n', 'n', '*', 'P', 't', 'v', 'g', 'l', 'u', 'd'],
+            Page::Settings => &[],
+        }
+    }
+    pub(super) fn execute_command(&mut self, key: char) -> Option<Job> {
+        let command = self.commands().into_iter().find(|c| c.key == key)?;
         if command.reason.is_some() {
             return None;
         }
-        self.close();
+        if self.menu {
+            self.update(Msg::Menu(false));
+        } else if self.modal == Some(Modal::Palette) {
+            self.close();
+        }
         match command.key {
             'q' => {
                 self.request_quit();

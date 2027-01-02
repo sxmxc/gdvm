@@ -59,7 +59,7 @@ exit 1
                         return
                 raise AssertionError(f"{label} timed out, last output {screen[-512:]}")
 
-            until(lambda s: b"Bad manifest" in s and b"Launch" in s, "library")
+            until(lambda s: b"Bad manifest" in s and b"Open project" in s, "library")
             os.write(master, b"\r")
             until(lambda _: (project / "ready").exists(), "editor")
             os.write(master, b"?")

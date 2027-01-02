@@ -84,7 +84,7 @@ async fn custom_build_lifecycle() -> Result<()> {
     assert_eq!(app.selected(), Some("nightly"));
     for key in ['g', 'l', 'v'] {
         let action = app.key(KeyCode::Char(key));
-        let job = if key == 'l' {
+        let job = if matches!(key, 'g' | 'l') {
             app.update(Msg::Accept)
         } else {
             action
@@ -139,6 +139,7 @@ fn edition_and_text_filters_combine() -> Result<()> {
     app.finish(
         Job::Releases(Channel::Stable, false),
         Ok(Outcome::Releases(github::Catalog {
+            sizes: Default::default(),
             notes: Default::default(),
             incomplete: false,
             ids: vec![
@@ -225,16 +226,24 @@ fn settings_round_trip_and_global_preservation() -> Result<()> {
         let b = terminal.backend().buffer();
         let screen: String = b.content.iter().map(|cell| cell.symbol()).collect();
         assert!(!screen.contains("sensitive-value"));
-        for text in ["Settings", "Available Releases", "[q] Quit"] {
+        for text in ["Settings", "Releases", "q Quit"] {
             assert!(screen.contains(text), "{text} missing on {page:?}");
         }
-        assert_eq!(screen.contains("Cache:"), page == Page::Settings);
         if page == Page::Settings {
-            assert!(screen.contains("[t] Theme: Nord"));
-            assert!(screen.contains("[p] Default channel: RC"));
+            assert!(screen.contains("Theme") && screen.contains("Nord"));
+            app.progress = None;
+            app.update(Msg::Category(3));
+            let downloads = compact(&app);
+            assert!(
+                downloads.contains("Clear cache")
+                    && downloads.contains("Default channel")
+                    && downloads.contains("RC")
+            );
+            app.update(Msg::Category(4));
+            assert!(!compact(&app).contains("sensitive-value"));
         }
         if page == Page::Available {
-            for text in ["[Enter/i]", "Channel: RC", "4.5-rc3", "All editions"] {
+            for text in ["Review install", "p RC", "4.5-rc3", "All editions"] {
                 assert!(screen.contains(text), "{text}");
             }
         }
@@ -448,7 +457,7 @@ fn terminal_theme_uses_the_full_viewport_and_previews_are_temporary() -> Result<
         app.update(Msg::Theme(choice as usize));
         terminal.draw(|f| ui::render(f, &app, &mut runtime, &mut Default::default()))?;
         let b = terminal.backend().buffer();
-        assert_eq!(b[(0, 0)].symbol(), "g");
+        assert_eq!(b[(1, 0)].symbol(), "G");
         assert_eq!(
             b[(0, 2)].bg == ratatui::style::Color::Reset,
             choice == ThemeChoice::Terminal
@@ -458,7 +467,8 @@ fn terminal_theme_uses_the_full_viewport_and_previews_are_temporary() -> Result<
             choice == ThemeChoice::Nord
         );
         app.update(Msg::Tab(Page::Installed));
-        assert_eq!(app.theme(), ThemeChoice::Terminal);
+        assert_eq!(app.theme(), choice);
+        assert_eq!(app.paths.settings.theme, ThemeChoice::Terminal);
         assert_eq!(app.form.theme, choice);
     }
     app.key(KeyCode::Char('?'));
@@ -484,19 +494,19 @@ fn release_rows_scroll_and_toasts_leave_the_inspector_visible() -> Result<()> {
     let mut runtime = test_runtime();
     for width in [80, 108, 140] {
         let lines = render_test(&app, &mut runtime, width);
-        assert!(lines[2].starts_with("┌ Releases "));
-        assert!(lines[2].contains("┐ ┌ Build inspector "));
-        assert!(lines[3].contains("/ Search"));
+        assert!(lines[4].starts_with(" ┌ Releases "));
+        assert!(lines[4].contains("┐ ┌ Selection "));
+        assert!(lines[5].contains("/ Search"));
         let top = lines
             .iter()
-            .position(|s| s.contains("▶ 4.0-stable"))
+            .position(|s| s.contains("▸") && s.contains("4.0 "))
             .unwrap();
         assert!(
-            lines[top].contains("▶")
+            lines[top].contains("▸")
                 && lines[top].contains(".NET")
                 && lines[top].contains("Available")
         );
-        assert!(lines[top + 1].contains("4.1-stable"));
+        assert!(lines[top + 1].contains("4.1 "));
         assert!(lines.iter().any(|s| s.contains('┃')));
     }
     for code in [KeyCode::PageDown, KeyCode::End] {
@@ -511,10 +521,14 @@ fn release_rows_scroll_and_toasts_leave_the_inspector_visible() -> Result<()> {
     assert!(app.scroll > 0);
     app.report("Test notification".into(), true);
     let screen = render_test(&app, &mut runtime, 108);
-    assert!(screen.iter().any(|s| s.contains("▶ 4.24-stable")));
-    assert!(screen.iter().any(|s| s.contains("Build inspector")));
+    assert!(
+        screen
+            .iter()
+            .any(|s| s.contains("▸") && s.contains("4.24 "))
+    );
+    assert!(screen.iter().any(|s| s.contains("Selection")));
     assert!(screen[22].contains("Test notification") && !screen[22].contains("│"));
-    assert!(screen[23].contains("[q] Quit"));
+    assert!(screen[23].contains("q Quit"));
     Ok(())
 }
 
@@ -533,7 +547,7 @@ fn hover_leaves_the_row_when_the_pointer_enters_the_inspector() -> Result<()> {
     app.update(Msg::Tab(Page::Available));
     let mut runtime = test_runtime();
     let lines = render_test(&app, &mut runtime, 108);
-    let row = lines.iter().position(|s| s.contains("4.4-stable")).unwrap() as u16;
+    let row = lines.iter().position(|s| s.contains("4.4 ")).unwrap() as u16;
     let mut terminal = Terminal::new(TestBackend::new(108, 24))?;
     for (column, hovered) in [(5, true), (85, false), (5, true)] {
         runtime.handle_event(
@@ -573,7 +587,7 @@ fn table_mouse_and_keyboard_share_the_scrolled_selection() -> Result<()> {
     let lines = render_test(&app, &mut runtime, 108);
     let top = lines
         .iter()
-        .position(|s| s.contains("▶ 4.0-stable"))
+        .position(|s| s.contains("▸") && s.contains("4.0 "))
         .unwrap() as u16;
     for kind in [
         MouseEventKind::ScrollDown,
@@ -674,15 +688,16 @@ fn settings_validation_discard_and_conflict_cancel() -> Result<()> {
     assert_eq!(app.form.fields[3].value(), "never-print-this");
     assert!(!screen.contains("never-print-this"));
     for label in [
-        "[Unsaved changes]",
+        "Unsaved changes",
         "▶ Download cache directory",
         "Use an absolute path",
-        "plain text in config.toml",
-        "[d] Discard changes",
+        "d Discard",
     ] {
         assert!(screen.contains(label), "{label}\n{screen}");
     }
-    app.focus = FocusState::intent(["command"]);
+    app.update(Msg::Category(4));
+    assert!(compact(&app).contains("plain text in config.toml"));
+    app.update(Msg::Category(5));
     assert!(
         compact(&app)
             .lines()
@@ -739,21 +754,27 @@ async fn inherited_pin_and_fallback_survive_removal_and_unpin() -> Result<()> {
     let screen = compact(&app);
     for text in [
         &app.paths.display_path(&app.paths.cwd),
-        "Project: studio-nightly-mono (MISSING)",
+        "cwd pin  studio-nightly-mono (MISSING)",
         "from ~/project",
         "[r] Register again",
-        "Launch 4.8 (fallback)",
-        "Export templates: Missing",
-        "SHA-512: Local baseline",
+        "Godot 4.8",
+        "Fallback · cwd pin missing",
+        "Not installed",
     ] {
         assert!(screen.contains(text), "{text}\n{screen}");
     }
-    assert!(!screen.contains("[u] Unpin"));
+    assert!(
+        app.commands()
+            .iter()
+            .any(|c| c.key == 'u' && c.reason.is_some())
+    );
     app.key(KeyCode::Char('r'));
     assert_eq!(app.inputs[0].value(), "studio-nightly-mono");
     app.update(Msg::Close);
     app.key(KeyCode::Char('P'));
-    assert!(compact(&app).contains("Full paths"));
+    assert!(
+        compact(&app).contains("Full paths") && compact(&app).contains("SHA-512 · Local baseline")
+    );
     app.update(Msg::Close);
     app.key(KeyCode::Char('l'));
     assert!(
@@ -766,7 +787,13 @@ async fn inherited_pin_and_fallback_survive_removal_and_unpin() -> Result<()> {
     );
     let job = app.update(Msg::Accept).unwrap();
     run_job(&mut app, job).await;
-    assert!(app.can_unpin() && compact(&app).contains("[u] Unpin"));
+    assert!(
+        app.can_unpin()
+            && app
+                .commands()
+                .iter()
+                .any(|c| c.key == 'u' && c.reason.is_none())
+    );
     app.key(KeyCode::Char('u'));
     let job = app.update(Msg::Accept).unwrap();
     run_job(&mut app, job).await;
@@ -792,6 +819,7 @@ fn failed_catalog_is_distinct_from_empty_and_filters_are_per_tab() -> Result<()>
     app.finish(
         retry,
         Ok(Outcome::Releases(github::Catalog {
+            sizes: Default::default(),
             notes: Default::default(),
             incomplete: false,
             ids: vec!["4.8-stable".into(), "4.7-stable".into()],
@@ -810,6 +838,7 @@ fn failed_catalog_is_distinct_from_empty_and_filters_are_per_tab() -> Result<()>
     app.finish(
         Job::Releases(Channel::Stable, true),
         Ok(Outcome::Releases(github::Catalog {
+            sizes: Default::default(),
             notes: Default::default(),
             incomplete: false,
             ids: vec![],
@@ -851,12 +880,14 @@ async fn downloads_preview_space_and_busy_stages_replace_actions() -> Result<()>
             .key(KeyCode::Char(if templates { 't' } else { 'i' }))
             .unwrap();
         run_job(&mut app, preview).await;
+        assert!(compact(&app).contains("Total download  1.5 MiB"));
+        app.update(Msg::DialogAction('P'));
         let screen = compact(&app);
         for text in [
             "Total download           1.5 MiB",
             "Cache space available",
             " free",
-            "▶ [ Cancel ]",
+            "Esc  Cancel",
         ] {
             assert!(screen.contains(text), "{text}\n{screen}");
         }
@@ -875,8 +906,13 @@ async fn downloads_preview_space_and_busy_stages_replace_actions() -> Result<()>
         ] {
             app.downloads.items.last_mut().unwrap().progress = Some(phase);
             let screen = compact(&app);
-            assert!(screen.contains(&format!("{label} 50%")), "{screen}");
-            assert!(screen.contains("[q] Quit"));
+            assert_eq!(
+                screen.matches(&format!("{label} 50%")).count(),
+                1,
+                "{screen}"
+            );
+            assert_eq!(screen.matches("50%").count(), 1);
+            assert!(screen.contains("q Quit"));
             assert!(app.key(KeyCode::Char('d')).is_none() && app.modal.is_none());
         }
         app.downloads.items.clear();
@@ -1238,7 +1274,7 @@ async fn pin_recovery_only_installs_a_confirmed_exact_match() -> Result<()> {
         "tag_name":id,"assets":[{"name":github::filename(id,false)?,"size":123,"browser_download_url":"https://example.invalid"}]
     }).to_string())?;
     run_job(&mut app, job).await;
-    assert!(compact(&app).contains("▶ [ Cancel ]"));
+    assert!(compact(&app).contains("Esc  Cancel"));
     assert!(app.update(Msg::Accept).is_none());
     assert!(app.downloads.using(id));
     assert_eq!(std::fs::read_to_string(pin)?, "4.4.1");
@@ -1254,6 +1290,7 @@ fn partial_catalog_is_searchable_and_marked() -> Result<()> {
     app.finish(
         job,
         Ok(Outcome::Releases(github::Catalog {
+            sizes: Default::default(),
             notes: Default::default(),
             ids: vec!["4.9-stable".into(), "4.4-stable-mono".into()],
             timestamp: SystemTime::now(),
@@ -1301,7 +1338,11 @@ async fn template_state_verification_and_mouse_recovery() -> Result<()> {
     fs::write(&version, "4.4.stable.mono\n")?;
     assert_eq!(status(), TemplateStatus::Unmanaged);
     let mut app = App::new(paths.clone());
-    assert!(compact(&app).contains("Export templates: Unmanaged"));
+    assert!(
+        compact(&app)
+            .lines()
+            .any(|l| l.contains("Templates") && l.contains("Unmanaged"))
+    );
     assert!(matches!(
         app.key(KeyCode::Char('t')),
         Some(Job::Preview {
@@ -1327,10 +1368,13 @@ async fn template_state_verification_and_mouse_recovery() -> Result<()> {
     for page in [Page::Installed, Page::Available] {
         app.update(Msg::Tab(page));
         for theme in ThemeChoice::ALL {
-            app.paths.settings.theme = theme;
+            app.form.theme = theme;
             let screen = compact(&app);
             assert!(
-                screen.contains("Export templates: Damaged") && screen.contains("SHA-512: Failed"),
+                screen
+                    .lines()
+                    .any(|l| l.contains("Templates") && l.contains("Damaged"))
+                    && screen.contains("Verification failed"),
                 "{screen}"
             );
         }
@@ -1339,7 +1383,7 @@ async fn template_state_verification_and_mouse_recovery() -> Result<()> {
         assert!(
             lines
                 .iter()
-                .any(|l| l.contains("4.4-stable") && l.contains("Damaged"))
+                .any(|l| l.contains("Templates") && l.contains("Damaged"))
         );
         let row = lines
             .iter()
@@ -1352,7 +1396,7 @@ async fn template_state_verification_and_mouse_recovery() -> Result<()> {
         ] {
             let event = CtEvent::Mouse(MouseEvent {
                 kind,
-                column: 95,
+                column: 86,
                 row,
                 modifiers: KeyModifiers::NONE,
             });
@@ -1465,7 +1509,7 @@ fn pin_buttons_and_explicit_fallback_keep_the_original_preferences() -> Result<(
     std::fs::write(&pin, missing)?;
     let mut app = App::new(paths.clone());
     assert!(app.missing_pin() && !app.missing_custom());
-    assert!(compact(&app).contains("(fallback)"));
+    assert!(compact(&app).contains("Fallback · cwd pin missing"));
     assert!(matches!(app.key(KeyCode::Enter),Some(Job::Launch(id)) if id==editor.id));
     let mut runtime = test_runtime();
     for (column, lookup) in [(7, true), (48, false)] {
@@ -1478,7 +1522,7 @@ fn pin_buttons_and_explicit_fallback_keep_the_original_preferences() -> Result<(
             let event = CtEvent::Mouse(MouseEvent {
                 kind,
                 column,
-                row: 2,
+                row: 3,
                 modifiers: KeyModifiers::NONE,
             });
             if let EventResult::Emit(msg) = runtime.handle_event(event, &app) {
@@ -1755,21 +1799,21 @@ async fn integrated_layout_focus_mouse_and_cancel() -> Result<()> {
     assert_eq!(app.page, Page::Projects);
     scan(&mut app).await;
     for theme in ThemeChoice::ALL {
-        app.paths.settings.theme = theme;
+        app.form.theme = theme;
         let frame = compact(&app);
         for text in [
-            "Project inspector",
+            "Selection",
             "Avalon",
             "Missing editor",
             "Project pin",
-            "[q] Quit",
+            "q Quit",
         ] {
             assert!(frame.contains(text), "{text}\n{frame}")
         }
     }
     let preview = app.key(KeyCode::Enter).unwrap();
     run_job(&mut app, preview).await;
-    assert!(compact(&app).contains("Open project after installation"));
+    assert!(compact(&app).contains("Open Avalon when installation finishes"));
     click(&mut app, &mut runtime, "Export templates")?;
     assert!(app.install_templates);
     assert!(compact(&app).contains("2.0 MiB"));
@@ -1781,7 +1825,7 @@ async fn integrated_layout_focus_mouse_and_cancel() -> Result<()> {
     assert_eq!(app.downloads.items.len(), 2);
     assert_eq!(app.downloads.consumers(1).len(), 1);
     assert!(compact(&app).contains("+2 queued"));
-    click(&mut app, &mut runtime, "[D] 4.5-stable")?;
+    click(&mut app, &mut runtime, "4.5-stable · Editor")?;
     click(&mut app, &mut runtime, "Templates    Queued")?;
     assert_eq!(app.downloads.selection(), 1);
     app.update(Msg::Choice(0));
@@ -1976,6 +2020,9 @@ async fn empty_views_discovery_settings_and_project_search() -> Result<()> {
     let game = project_at(&paths, "Nightfall Ω", "studio-nightly")?;
     let mut app = App::new(paths);
     scan(&mut app).await;
+    assert!(compact(&app).contains("No editors installed"));
+    click(&mut app, &mut test_runtime(), "Browse Godot releases")?;
+    assert_eq!(app.page, Page::Available);
     app.update(Msg::Tab(Page::Projects));
     assert!(compact(&app).contains("No projects registered"));
     app.key(KeyCode::Char('D'));
@@ -2039,7 +2086,7 @@ async fn run_game_uses_project_root_and_only_records_successful_starts() -> Resu
     let mut app = App::new(paths.clone());
     scan(&mut app).await;
     app.update(Msg::Tab(Page::Projects));
-    assert!(compact(&app).contains("[g] Run"));
+    assert!(compact(&app).contains("g Run"));
     assert_eq!(app.last_launch(app.selected_project().unwrap()), "Unknown");
     for success in [true, false] {
         if !success {
@@ -2435,7 +2482,7 @@ fn palette_keyboard_focus_and_confirmation() -> Result<()> {
     app.update(Msg::Tab(Page::Installed));
     app.open(Modal::Palette);
     app.progress = Some(Progress::Stage("busy"));
-    for c in "unregister".chars() {
+    for c in "delete managed".chars() {
         press(&mut app, KeyCode::Char(c));
     }
     assert!(compact(&app).contains("Wait for the current operation"));
@@ -2518,10 +2565,14 @@ async fn switch_project_directory_and_restore_without_changing_pins() -> Result<
         app.row = i;
         app.desktop = None;
         assert!(app.key(KeyCode::Char('O')).is_none());
+        app.key(KeyCode::Char(' '));
         assert!(compact(&app).contains("Set working directory"));
+        app.update(Msg::Menu(false));
         if i == 1 {
             app.desktop = Some(Desktop::Finder);
-            assert!(compact(&app).contains("[O] Finder"));
+            app.key(KeyCode::Char(' '));
+            assert!(compact(&app).contains("Finder"));
+            app.update(Msg::Menu(false));
             assert!(matches!(app.update(Msg::Action('O')),Some(Job::Folder(_,path)) if path==b));
             assert_eq!(app.paths.cwd, a);
         }
@@ -2567,6 +2618,7 @@ fn download_limit_settings() -> Result<()> {
     let (_tmp, paths) = fixture()?;
     let mut app = App::new(paths);
     app.update(Msg::Tab(Page::Settings));
+    app.update(Msg::Category(3));
     assert!(compact(&app).contains("Blank or 0 for unlimited"));
     for invalid in ["-1", "1.2", "4294967296", "abc"] {
         app.update(Msg::Setting(4, InputState::new(invalid)));
@@ -2597,7 +2649,12 @@ async fn development_channel_persists_and_installs_without_templates() -> Result
     for _ in 0..3 {
         app.key(KeyCode::Char('p'));
     }
-    assert!(compact(&app).contains("Default channel: DEV"));
+    app.update(Msg::Category(3));
+    assert!(
+        compact(&app)
+            .lines()
+            .any(|l| l.contains("Default channel") && l.contains("DEV"))
+    );
     app.save_settings();
     let mut paths = app.paths.clone();
     paths.settings = toml::from_str(&fs::read_to_string(paths.root.join("config.toml"))?)?;
@@ -2625,5 +2682,219 @@ async fn development_channel_persists_and_installs_without_templates() -> Result
     assert!(app.usable(id));
     assert_eq!(app.update_channel(id), Some(Channel::Dev));
     assert_eq!(app.templates(id), TemplateStatus::Missing);
+    Ok(())
+}
+
+#[test]
+fn compact_settings_and_release_controls() -> Result<()> {
+    let (_tmp, paths) = fixture()?;
+    let mut app = App::new(paths);
+    app.update(Msg::Tab(Page::Available));
+    let releases = compact(&app);
+    for label in ["/ Search", "p Stable", "m All", "F Filters"] {
+        assert!(releases.contains(label), "{releases}");
+    }
+    app.update(Msg::Tab(Page::Settings));
+    let mut runtime = test_runtime();
+    for (index, layout) in ["Split", "Stacked"].into_iter().enumerate() {
+        app.update(Msg::Layout(index));
+        let lines = render_test(&app, &mut runtime, 56);
+        let screen = lines.join("\n");
+        for label in [layout, "Terminal", "Café Racer", "Enter Open", "Ctrl+P"] {
+            assert!(screen.replace("  ", " ").contains(label), "{screen}");
+        }
+        assert!(
+            lines
+                .iter()
+                .any(|row| row.contains("Café Racer ") && row.contains("Ready")),
+            "{screen}"
+        );
+    }
+    Ok(())
+}
+
+#[test]
+fn appearance_migrates_previews_and_persists_independently() -> Result<()> {
+    let (_tmp, mut paths) = fixture()?;
+    assert_eq!(paths.settings.layout, LayoutChoice::Split);
+    assert_eq!(paths.settings.theme, ThemeChoice::Terminal);
+    paths.settings = toml::from_str("theme = 'dracula'")?;
+    let mut app = App::new(paths);
+    app.update(Msg::Tab(Page::Settings));
+    assert!(!app.stacked());
+    assert_eq!(app.theme(), ThemeChoice::Dracula);
+    let mut runtime = test_runtime();
+    click(&mut app, &mut runtime, "Split")?;
+    assert_eq!(app.form.picker, Some("layout"));
+    click(&mut app, &mut runtime, "Stacked")?;
+    assert!(app.stacked());
+    assert_eq!(app.theme(), ThemeChoice::Dracula);
+    let preview = compact(&app);
+    assert!(
+        preview.contains("Café Racer")
+            && preview.contains("Ready")
+            && preview.contains("Open editor")
+    );
+    assert!(
+        preview
+            .lines()
+            .any(|s| s.contains("Open editor") && s.contains("Space Actions"))
+    );
+    app.update(Msg::Theme(2));
+    app.update(Msg::Category(3));
+    app.update(Msg::Tab(Page::Installed));
+    assert!(app.stacked() && app.theme() == ThemeChoice::Light);
+    app.update(Msg::Tab(Page::Settings));
+    app.key(KeyCode::Char('d'));
+    assert!(!app.stacked() && app.theme() == ThemeChoice::Dracula);
+    app.update(Msg::Layout(1));
+    app.update(Msg::Theme(1));
+    assert!(matches!(app.key(KeyCode::Char('s')), Some(Job::Refresh)));
+    let mut paths = app.paths.clone();
+    paths.settings = toml::from_str(&std::fs::read_to_string(paths.root.join("config.toml"))?)?;
+    let restarted = App::new(paths);
+    assert!(restarted.stacked() && restarted.theme() == ThemeChoice::Nord);
+    Ok(())
+}
+
+#[test]
+fn commands_and_mouse_confirm_global_and_restore_the_selected_build() -> Result<()> {
+    let (_tmp, paths) = fixture()?;
+    managed(&paths, "4.4-stable")?;
+    managed(&paths, "4.5-stable")?;
+    paths.set_global(Some("4.5-stable".into()))?;
+    let mut app = App::new(paths);
+    app.restore_row(Some("4.4-stable"));
+    let mut runtime = test_runtime();
+    for layout in 0..2 {
+        app.update(Msg::Layout(layout));
+        app.key(KeyCode::Char(' '));
+        assert!(app.menu);
+        render_test(&app, &mut runtime, 100);
+        if let EventResult::Emit(msg) =
+            runtime.handle_event(CtEvent::Key(event::KeyEvent::from(KeyCode::Esc)), &app)
+        {
+            app.update(msg);
+        }
+        assert!(!app.menu && app.focus.contains_path(["builds"]));
+        for method in 0..3 {
+            match method {
+                0 => assert!(app.key(KeyCode::Char('g')).is_none()),
+                1 => {
+                    click(&mut app, &mut runtime, "Space Actions")?;
+                    click(&mut app, &mut runtime, "Set global default")?;
+                }
+                _ => {
+                    app.open(Modal::Palette);
+                    app.update(Msg::Edit(0, InputState::new("global default")));
+                    click(&mut app, &mut runtime, "Set global default")?;
+                }
+            }
+            assert!(
+                app.modal == Some(Modal::Global) && app.focus.contains_path(["dialog", "cancel"])
+            );
+            let dialog = compact(&app);
+            assert!(
+                dialog.contains("Current     4.5-stable")
+                    && dialog.contains("Proposed    4.4-stable")
+            );
+            app.update(Msg::Close);
+            assert!(app.focus.contains_path(["builds"]));
+            assert_eq!(app.selected(), Some("4.4-stable"));
+            assert_eq!(app.paths.global()?.as_deref(), Some("4.5-stable"));
+        }
+    }
+    app.key(KeyCode::Char('g'));
+    assert!(
+        matches!(app.update(Msg::Accept),Some(Job::Select{id,local:false}) if id=="4.4-stable")
+    );
+    Ok(())
+}
+
+#[test]
+fn project_geometry_survives_resize_with_wide_names_and_all_themes() -> Result<()> {
+    let (_tmp, paths) = fixture()?;
+    managed(&paths, "4.5-stable-mono")?;
+    let mut app = App::new(paths);
+    for name in [
+        "Avalon",
+        "Café Racer",
+        "Tidal Gardens",
+        "木漏れ日 — very long project name with spaces",
+    ] {
+        let dir = project_at(
+            &app.paths,
+            name,
+            if name == "Avalon" {
+                "4.5.1"
+            } else {
+                "4.5-mono"
+            },
+        )?;
+        app.projects.rows.push(Project::inspect(&app.paths, &dir));
+    }
+    app.update(Msg::Tab(Page::Projects));
+    app.row = 1;
+    let id = app.selected().unwrap().to_owned();
+    let mut runtime = test_runtime();
+    for layout in 0..2 {
+        app.update(Msg::Layout(layout));
+        for theme in ThemeChoice::ALL {
+            app.form.theme = theme;
+            for (w, h) in [
+                (80, 24),
+                (120, 28),
+                (160, 48),
+                (67, 17),
+                (220, 38),
+                (80, 24),
+            ] {
+                let mut term = Terminal::new(TestBackend::new(w, h))?;
+                term.draw(|f| ui::render(f, &app, &mut runtime, &mut Default::default()))?;
+                let buf = term.backend().buffer();
+                let lines: Vec<String> = buf
+                    .content
+                    .chunks(w as usize)
+                    .map(|r| r.iter().map(|c| c.symbol()).collect())
+                    .collect();
+                assert!(lines[0].contains("cwd"));
+                assert!(lines[h as usize - 1].contains("Ctrl+P"));
+                assert_eq!(app.selected(), Some(id.as_str()));
+                let y = lines
+                    .iter()
+                    .position(|l| l.contains("▸") && l.contains("Café Racer"))
+                    .unwrap_or_else(|| panic!("{w}×{h}\n{}", lines.join("\n")));
+                assert!(lines[y].contains(".NET"));
+                assert_eq!(lines.iter().any(|l| l.contains("Selection")), layout == 0);
+                if w >= 80 {
+                    assert!(lines.iter().any(|l| l.contains("Tidal Gardens")));
+                    assert!(lines.iter().any(|l| l.contains("Enter  Open editor")));
+                    assert_eq!(lines.iter().filter(|l| l.contains("Ctrl+P")).count(), 1);
+                    assert_eq!(
+                        lines.iter().position(|l| l.contains("Enter  Open editor")),
+                        Some(if layout == 0 {
+                            17
+                        } else {
+                            (h - 4).min(29) as usize
+                        })
+                    );
+                    let start = if layout == 1 {
+                        (w.saturating_sub(144) / 2).max(2) + 1
+                    } else {
+                        3
+                    };
+                    let end = if layout == 1 {
+                        w - start - 1
+                    } else if w == 80 {
+                        44
+                    } else {
+                        w / 2
+                    };
+                    assert_eq!(buf[(start, y as u16)].bg, buf[(end, y as u16)].bg);
+                    assert_ne!(buf[(start, y as u16)].bg, buf[(3, 3)].bg);
+                }
+            }
+        }
+    }
     Ok(())
 }

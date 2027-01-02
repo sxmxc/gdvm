@@ -103,7 +103,9 @@ fn help(page: Page) -> String {
         ],
         Page::Settings => vec![
             "j            Project discovery and directories",
-            "↑ ↓          Move between settings",
+            "1–6          Switch category · 1 Appearance",
+            "↑ ↓          Move between fields and categories",
+            "Space/Enter  Open selector or choose · Esc closes",
             "p / t        Default channel / preview theme",
             "g / x        Toggle godot command / delete archives after install",
             "← →          Move caret while editing",
@@ -133,22 +135,25 @@ fn help(page: Page) -> String {
                 "/   m   Esc  Search / change edition / reset filters",
                 "F / *        Filter and sort / toggle favorite",
                 "S            Review storage and clean up components",
-                "g / l / u    Set default / pin here / unpin here",
+                "g / l / u    Confirm default / pin here / unpin here",
                 "t / v / P    Get or compare templates / verify / paths",
                 "k / f        Check or install pin / refresh current view",
             ]);
             rows
         }
     };
+    if page != Page::Settings {
+        lines.insert(0, "Space        Actions for the selected row");
+    }
     lines.insert(0, "Ctrl+P       Search and run commands");
     lines.extend([
         "",
-        "Tab / ⇧Tab   Switch views from the list or Default channel",
+        "Tab / ⇧Tab   Switch views outside text fields",
         "a / c        Activity / clear download cache",
         "D            Downloads · x cancel, r retry, c clear finished",
         "q            Quit · confirm cancellation if downloading",
         "",
-        "▶ active or selected    ★ project pin    -mono C#/.NET",
+        "▸ selected    ♥ favorite    -mono C#/.NET",
     ]);
     lines.join("\n")
 }
@@ -170,18 +175,14 @@ impl Dialog {
         let build = app.entry(id).and_then(|e| e.build.as_ref());
         let pin = app.paths.cwd.join(".godot-version");
         match self.kind {
-            Modal::Palette => (
-                "Command palette",
-                String::new(),
-                if app
-                    .commands()
-                    .get(app.view.choice)
-                    .is_some_and(|c| c.reason.is_none())
-                {
-                    "Run"
-                } else {
-                    ""
-                },
+            Modal::Palette => ("Commands", String::new(), ""),
+            Modal::Global => (
+                "Change global default",
+                format!(
+                    "Current     {}\nProposed    {id}\n\nProjects without a pin will use the new default.",
+                    app.global.as_deref().unwrap_or("None")
+                ),
+                "Set default",
             ),
             Modal::Criteria => ("Filter and sort builds", String::new(), "Apply"),
             Modal::Storage => (
@@ -466,10 +467,24 @@ impl Dialog {
                 (
                     "Full paths",
                     format!(
-                        "{id}\n\n{label}\n{}\n\nExport templates\n{}{source}\n\nPin here\n{}",
+                        "{id}\nSHA-512 · {3}\n{4}\n\n{label}\n{0}\n\nExport templates\n{1}{source}\n\nPin here\n{2}",
                         engine.display(),
                         templates.display(),
-                        pin.display()
+                        pin.display(),
+                        app.checks.get(id).map(String::as_str).unwrap_or(
+                            if build.is_some_and(|b| b.custom) {
+                                "Local baseline"
+                            } else if build.is_some() {
+                                "Checked on install"
+                            } else {
+                                "On install"
+                            }
+                        ),
+                        if app.update_channel(id).is_some() {
+                            app.update_summary(id)
+                        } else {
+                            String::new()
+                        }
                     ),
                     "Close",
                 )
@@ -642,25 +657,39 @@ impl Dialog {
         }
     }
 
-    pub fn area(&self, area: Rect) -> Rect {
+    pub fn area(&self, area: Rect, app: &App) -> Rect {
+        if self.kind == Modal::Download && !app.install_paths && app.updates.target.is_none() {
+            return area.centered(Length(57), Length(16));
+        }
         let height = match self.kind {
             Modal::Help => 20,
-            Modal::Palette | Modal::Storage | Modal::Criteria | Modal::Delete => 22,
-            Modal::Downloads | Modal::Download => 21,
-            Modal::Quit => 11,
+            Modal::Palette => 16,
+            Modal::Storage | Modal::Criteria | Modal::Delete => 22,
+            Modal::Downloads => 21,
+            Modal::Download => 23,
+            Modal::Quit | Modal::Global => 11,
             Modal::Register => 15,
             Modal::Filter => 9,
             Modal::Clear | Modal::Conflict | Modal::Pin | Modal::Unpin => 13,
             _ => 19,
         };
-        area.centered(Length(76), Length(height))
+        let width = match self.kind {
+            Modal::Palette => 54,
+            Modal::Global => 60,
+            _ => 76,
+        };
+        area.centered(Length(width), Length(height))
     }
 }
 
 fn dialog_button(ctx: &mut Surface<'_>, id: &'static str, title: &str, key: char, area: Rect) {
     let ui = Theme::new(ctx.state().theme());
     let focused = ctx.state().focus.contains_path(["dialog", id]);
-    let label = format!("{} [ {title} ]", if focused { "▶" } else { " " });
+    let label = if ctx.state().modal == Some(Modal::Download) {
+        title.to_owned()
+    } else {
+        format!("{} [ {title} ]", if focused { "▶" } else { " " })
+    };
     ctx.component(
         id,
         Button::new(label)
@@ -684,10 +713,15 @@ impl Component<App, Msg> for Dialog {
 
     fn declare(&mut self, ctx: &mut Surface<'_>) {
         let ui = Theme::new(ctx.state().theme());
+        if self.kind == Modal::Palette {
+            palette(ctx);
+            return;
+        }
         let (title, description, submit) = self.content(ctx.state());
+        let review = self.kind == Modal::Download && ctx.state().preview.is_some();
         let block = ui
-            .panel(title, true)
-            .padding(Padding::symmetric(2, 1))
+            .panel(if review { "" } else { title }, true)
+            .padding(Padding::symmetric(2, u16::from(!review)))
             .fg(ui.controls.foreground)
             .bg(ui.controls.surface);
         let area = ctx.area();
@@ -706,8 +740,7 @@ impl Component<App, Msg> for Dialog {
         };
         if matches!(
             self.kind,
-            Modal::Palette
-                | Modal::Storage
+            Modal::Storage
                 | Modal::Criteria
                 | Modal::Downloads
                 | Modal::Updates
@@ -786,6 +819,15 @@ impl Component<App, Msg> for Dialog {
                 details,
             )
         }
+        if review {
+            let [accept, _, cancel] =
+                Layout::horizontal([Length(18), Min(0), Length(14)]).areas(hint);
+            if !submit.is_empty() {
+                dialog_button(ctx, "submit", &format!("y  {submit}"), 's', accept);
+            }
+            dialog_button(ctx, "cancel", "Esc  Cancel", 'x', cancel);
+            return;
+        }
         if matches!(self.kind, Modal::Downloads | Modal::Discovery) {
             dialog_button(ctx, "close", submit, 'x', buttons);
             return;
@@ -844,6 +886,9 @@ impl Component<App, Msg> for Dialog {
         {
             return EventResult::Emit(Msg::DialogAction(c));
         }
+        if self.kind == Modal::Download && key.code == KeyCode::Char('P') {
+            return EventResult::Emit(Msg::DialogAction('P'));
+        }
         if self.kind == Modal::Notes && key.code == KeyCode::Char('b') {
             return EventResult::Emit(Msg::DialogAction('b'));
         }
@@ -878,4 +923,108 @@ impl Component<App, Msg> for Dialog {
             _ => EventResult::Ignored,
         }
     }
+}
+
+fn palette(ctx: &mut Surface<'_>) {
+    use ratcn::{CommandPalette, CommandPaletteItem, CommandPaletteStyle};
+    let app = ctx.state();
+    let ui = Theme::new(app.theme());
+    let c = ui.controls;
+    let block = ui
+        .panel("", true)
+        .bg(c.surface)
+        .padding(Padding::horizontal(2));
+    let area = block.inner(ctx.area());
+    ctx.paint_widget(Clear, ctx.area());
+    ctx.paint_widget(block, ctx.area());
+    let [title, list, help] = Layout::vertical([Length(1), Min(4), Length(1)]).areas(area);
+    let subject = match app.page {
+        Page::Projects => app
+            .selected_project()
+            .map(|p| p.meta.name.as_str())
+            .unwrap_or("Projects"),
+        Page::Settings => "Settings",
+        _ => app.selected().unwrap_or("Editors"),
+    };
+    ctx.paint_widget(
+        middle(&format!("Commands   /   {subject}"), title.width as usize).bold(),
+        title,
+    );
+    let commands = app.commands();
+    let items = commands.iter().map(|cmd| {
+        let label = if let Some(reason) = cmd.reason {
+            format!("{} · {reason}", cmd.name)
+        } else {
+            cmd.name.to_owned()
+        };
+        CommandPaletteItem::new(cmd.key, label)
+            .hint(cmd.shortcut())
+            .disabled(cmd.reason.is_some())
+    });
+    let hint = commands
+        .iter()
+        .find_map(|cmd| cmd.reason)
+        .filter(|_| commands.iter().all(|cmd| cmd.reason.is_some()));
+    ctx.paint_widget(
+        hint.unwrap_or("↑↓  Select    Enter  Run    Esc  Close")
+            .fg(if hint.is_some() {
+                c.warning
+            } else {
+                c.muted_foreground
+            }),
+        help,
+    );
+    let keys: Vec<_> = commands.iter().map(|cmd| cmd.key).collect();
+    ctx.component(
+        "Command",
+        CommandPalette::new(items)
+            .filter(false)
+            .placeholder("Find a command")
+            .empty_message("No matching commands")
+            .query(|a: &App| &a.inputs[0], |v| Msg::Edit(0, v))
+            .item_focus(
+                |a| a.commands().get(a.view.choice).map(|cmd| cmd.key),
+                move |k| Msg::Choice(keys.iter().position(|&key| key == k).unwrap_or(0)),
+            )
+            .style(move |t| CommandPaletteStyle {
+                focused_background: c.surface,
+                focused_row_background: ui.selection,
+                focused_row_foreground: ui.selected_text(),
+                disabled_background: c.surface,
+                disabled_foreground: c.muted_foreground,
+                ..CommandPaletteStyle::from_theme(t)
+            })
+            .on_select(Msg::Execute)
+            .on_dismiss(|| Msg::Close),
+        list,
+    );
+    // CommandPalette supplies a frame for standalone use. The enclosing dialog
+    // already has a border, so leave only the prompt and interactive rows.
+    ctx.paint(move |p| {
+        p.with_buffer(list, |r, b| {
+            for (y, row) in r.rows().enumerate() {
+                if y == 0 || y == 2 || row.bottom() == r.bottom() {
+                    b.set_string(
+                        row.x,
+                        row.y,
+                        " ".repeat(row.width as usize),
+                        ratatui::style::Style::new().bg(c.surface),
+                    );
+                } else if row.width > 1 {
+                    if y == 1 {
+                        for x in row.x + 1..row.right() - 1 {
+                            let cell = &mut b[(x, row.y)];
+                            if cell.bg == c.surface {
+                                cell.set_bg(c.background);
+                            }
+                        }
+                        b[(row.x + 1, row.y)].set_symbol("/").set_fg(c.primary);
+                    }
+                    for x in [row.x, row.right() - 1] {
+                        b[(x, row.y)].set_symbol(" ").set_bg(c.surface);
+                    }
+                }
+            }
+        })
+    });
 }

@@ -17,7 +17,7 @@ fn transfer(item: &Item) -> String {
 }
 pub fn progress(ctx: &mut Surface<'_>, item: &Item, area: Rect) {
     let count = ctx.state().downloads.queued();
-    let mut text = format!("[D] {} · {} · {}", item.id, item.component(), item.status());
+    let mut text = format!("{} · {} · {}", item.id, item.component(), item.status());
     let suffix = if count > 0 {
         format!("  +{count} queued")
     } else {
@@ -80,31 +80,59 @@ pub fn install(ctx: &mut Surface<'_>, area: Rect) {
     let app = ctx.state();
     let Some(p) = &app.preview else { return };
     let ui = Theme::new(app.theme());
-    let [title, project, editor, export, launch, _, details] = Layout::vertical([
+    let [
+        title,
+        project,
+        rule,
+        _,
+        editor,
+        export,
+        _,
+        launch,
+        warning,
+        divider,
+        details,
+    ] = Layout::vertical([
         Length(1),
         Length(1),
         Length(1),
+        Max(1),
+        Length(1),
+        Length(1),
+        Max(1),
         Length(1),
         Length(1),
         Length(1),
-        Min(0),
+        Min(2),
     ])
     .areas(area);
-    let edition = if p.id.ends_with("-mono") {
-        ".NET/Mono"
-    } else {
-        "Standard"
-    };
     let dev = github::channel(&p.id) == "DEV";
-    let label = if dev { "Development build" } else { "Godot" };
+    let heading = if let Some(proj) = &app.setup {
+        format!("Set up {}", proj.meta.name)
+    } else if dev {
+        "Development build".into()
+    } else if p.templates {
+        "Compare templates".into()
+    } else {
+        "Review installation".into()
+    };
+    ctx.paint_widget(middle(&heading, title.width as usize).bold(), title);
+    let source = app
+        .setup
+        .as_ref()
+        .map_or("Godot", |proj| proj.source(app.global.as_deref()));
     ctx.paint_widget(
-        format!("{label} {} · {edition}", p.id).bold().fg(if dev {
+        format!("{source}   {}   ·   {}", p.id, browser::edition(&p.id)).fg(if dev {
             ui.controls.warning
         } else {
-            ui.controls.primary
+            ui.controls.muted_foreground
         }),
-        title,
+        project,
     );
+    for row in [rule, divider] {
+        ctx.paint_widget("─".repeat(row.width as usize).fg(ui.controls.border), row);
+    }
+    let expanded = app.install_paths || app.updates.target.is_some();
     let mut total = Some(0u64);
     let mut text = vec![format!(
         "Cache space available    {} · {}",
@@ -151,7 +179,16 @@ pub fn install(ctx: &mut Surface<'_>, area: Rect) {
             ctx,
             row,
             if tpl { 't' } else { 'e' },
-            format!("{name:<24} {label}"),
+            format!(
+                "{name:<20} {:<9} {label}",
+                if tpl {
+                    "Optional"
+                } else if app.setup.is_some() {
+                    "Required"
+                } else {
+                    ""
+                }
+            ),
             checked,
         );
         if checked && !installed && !a.cached && !queued {
@@ -178,7 +215,7 @@ pub fn install(ctx: &mut Surface<'_>, area: Rect) {
         let old = app.dialog_id.as_deref().unwrap_or_default();
         ctx.paint_widget(
             format!("Keep {old} and all existing pins").fg(ui.controls.primary),
-            project,
+            warning,
         );
         let global = app.global.as_deref().unwrap_or("none");
         toggle(
@@ -190,22 +227,52 @@ pub fn install(ctx: &mut Surface<'_>, area: Rect) {
         );
     }
     if let Some(proj) = &app.setup {
-        let warning = app.compatibility(proj, &p.id).unwrap_or_default();
-        ctx.paint_widget(
-            middle(
-                &format!("{}  {warning}", proj.meta.name),
-                area.width as usize,
+        if let Some(message) = app.compatibility(proj, &p.id) {
+            ctx.paint_widget(
+                middle(&message, area.width as usize).fg(ui.controls.warning),
+                warning,
             )
-            .fg(ui.controls.warning),
-            project,
-        );
+        }
         toggle(
             ctx,
             launch,
             'o',
-            "Open project after installation".into(),
+            format!(
+                "Open {} when installation finishes",
+                middle(&proj.meta.name, area.width.saturating_sub(39) as usize)
+            ),
             app.open_after,
         )
+    }
+    if !expanded {
+        let [amount, info] = Layout::vertical([Length(1), Length(1)]).areas(details);
+        let [total_area, free] = Layout::horizontal([Min(0), Length(16)]).areas(amount);
+        ctx.paint_widget(
+            format!(
+                "Total download  {}",
+                total.map(size).unwrap_or_else(|| "Unknown".into())
+            )
+            .bold(),
+            total_area,
+        );
+        ctx.paint_widget(
+            Line::raw(format!("{} free", size(p.cache_free)))
+                .right_aligned()
+                .fg(ui.controls.muted_foreground),
+            free,
+        );
+        let [note, paths] = Layout::horizontal([Min(0), Length(22)]).areas(info);
+        ctx.paint_widget(
+            if p.templates {
+                "Adopt only an exact match"
+            } else {
+                "Extracted size unknown"
+            }
+            .fg(ui.controls.muted_foreground),
+            note,
+        );
+        command(ctx, 'P', "P  Paths & disk space", paths);
+        return;
     }
     text.insert(
         0,
@@ -218,7 +285,11 @@ pub fn install(ctx: &mut Surface<'_>, area: Rect) {
     if p.templates {
         text.push("Adopt only an exact match. Existing files stay unchanged.".into())
     }
-    ctx.paint_widget(Paragraph::new(text.join("\n")), details);
+    let [detail, back] = Layout::vertical([Min(0), Length(1)]).areas(details);
+    ctx.paint_widget(Paragraph::new(text.join("\n")), detail);
+    if app.updates.target.is_none() {
+        command(ctx, 'P', "P  Hide paths", back)
+    }
 }
 pub(super) fn command(ctx: &mut Surface<'_>, key: char, text: &str, area: Rect) {
     let ui = Theme::new(ctx.state().theme());
@@ -288,38 +359,6 @@ pub fn list(ctx: &mut Surface<'_>, kind: Modal, area: Rect) -> u16 {
     let mut selected = app.projects.choice;
     let mut max = 0;
     let (table, rows, empty) = match kind {
-        Modal::Palette => {
-            let [search, table, reason] =
-                Layout::vertical([Length(3), Min(1), Length(1)]).areas(area);
-            let input = Input::new()
-                .value(|a: &App| &a.inputs[0], |v| Msg::Edit(0, v))
-                .on_submit(|| Msg::Accept);
-            dialog::field(ctx, "Command", input, &app.inputs[0], None, search);
-            selected = app.view.choice;
-            let commands = app.commands();
-            if let Some(reason_text) = commands.get(selected).and_then(|c| c.reason) {
-                ctx.paint_widget(reason_text.fg(ui.controls.warning), reason);
-            }
-            (
-                table,
-                commands
-                    .iter()
-                    .map(|c| {
-                        format!(
-                            "{:<7} {}{}",
-                            c.shortcut(),
-                            c.name,
-                            if c.reason.is_some() {
-                                " · unavailable"
-                            } else {
-                                ""
-                            }
-                        )
-                    })
-                    .collect(),
-                "No matching commands",
-            )
-        }
         Modal::Criteria => {
             selected = app.view.choice;
             let [table, hint] = Layout::vertical([Min(1), Length(2)]).areas(area);
@@ -637,7 +676,6 @@ pub fn list(ctx: &mut Surface<'_>, kind: Modal, area: Rect) -> u16 {
 }
 pub fn navigate(kind: Modal, key: KeyCode, app: &App, max: u16) -> Option<Msg> {
     let (selected, len) = match kind {
-        Modal::Palette => (app.view.choice, app.commands().len()),
         Modal::Storage => (app.view.choice, app.view.inventory.parts.len()),
         Modal::Criteria => (app.view.choice, app.view.draft.rows().len()),
         Modal::Updates => (
@@ -662,7 +700,6 @@ pub fn navigate(kind: Modal, key: KeyCode, app: &App, max: u16) -> Option<Msg> {
                 && matches!(
                     kind,
                     Modal::Storage
-                        | Modal::Palette
                         | Modal::Criteria
                         | Modal::Updates
                         | Modal::ChoosePin
