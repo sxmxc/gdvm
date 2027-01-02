@@ -2,12 +2,14 @@ pub mod downloads;
 mod job;
 mod projects;
 pub mod settings;
+mod updates;
 use job::{Job, Outcome};
 
 use crate::{
     core::{
         github::{Channel, PinState},
         installer::Progress,
+        launch::Mode,
         library::Entry,
         paths::{Paths, PinReferences, ThemeChoice},
         projects::Project,
@@ -82,6 +84,9 @@ impl Flavor {
 #[derive(Copy, Clone, PartialEq)]
 pub enum Modal {
     Help,
+    Notes,
+    Updates,
+    ReviewUpdate,
     Register,
     Clear,
     Delete,
@@ -103,6 +108,7 @@ pub enum Modal {
     ProjectPin,
     ProjectUnpin,
     OpenWarning,
+    RunWarning,
     OverrideWarning,
     Dependencies,
 }
@@ -116,12 +122,14 @@ impl Modal {
                 | Self::Pin
                 | Self::Unpin
                 | Self::Download
+                | Self::ReviewUpdate
                 | Self::CancelDownload
                 | Self::Quit
                 | Self::Forget
                 | Self::ProjectPin
                 | Self::ProjectUnpin
                 | Self::OpenWarning
+                | Self::RunWarning
                 | Self::OverrideWarning
         )
     }
@@ -175,6 +183,7 @@ pub struct App {
     positions: [(Option<String>, usize, usize); 4],
     pub downloads: downloads::Downloads,
     pub projects: projects::Projects,
+    pub updates: updates::Updates,
     pub install_editor: bool,
     pub install_templates: bool,
     pub open_after: bool,
@@ -228,6 +237,7 @@ impl App {
             filters: Default::default(),
             positions: Default::default(),
             projects: Default::default(),
+            updates: Default::default(),
             downloads: Default::default(),
             install_editor: false,
             install_templates: false,
@@ -268,6 +278,16 @@ impl App {
             notice: None,
         };
         app.refresh();
+        for channel in Channel::ALL {
+            if app
+                .builds
+                .iter()
+                .any(|e| app.update_channel(&e.id) == Some(channel))
+                && let Some(catalog) = crate::core::github::cached_catalog(&app.paths, channel)
+            {
+                app.updates.catalogs.insert(channel, catalog);
+            }
+        }
         app.select_preferred();
         app.init_projects();
         if let Err(err) = command {
@@ -492,7 +512,8 @@ impl App {
             ]),
             Modal::Root => FocusState::intent(["dialog", "Directory"]),
             Modal::ProjectPath => FocusState::intent(["dialog", "Project path"]),
-            Modal::ChoosePin
+            Modal::Updates
+            | Modal::ChoosePin
             | Modal::OpenWith
             | Modal::Downloads
             | Modal::Dependencies
@@ -501,7 +522,7 @@ impl App {
                 FocusState::intent(["dialog", "Name or path"])
             }
             Modal::Filter => FocusState::intent(["dialog", "Filter by version"]),
-            Modal::Help | Modal::Paths => FocusState::intent(["dialog", "close"]),
+            Modal::Help | Modal::Paths | Modal::Notes => FocusState::intent(["dialog", "close"]),
             _ => FocusState::intent(["dialog", "cancel"]),
         };
     }
@@ -526,6 +547,9 @@ impl App {
     }
     fn begin(&mut self, job: &Job) {
         self.notice = None;
+        if matches!(job, Job::Select { local: false, .. }) {
+            self.cancel_default();
+        }
         self.active = Some(job.clone());
         self.operation = job.label();
         if matches!(job, Job::Lookup(_)) {
@@ -546,9 +570,6 @@ impl App {
         if matches!(&job,Job::Preview{cancel,..} if cancel.stopped()) {
             return;
         }
-        if matches!(job, Job::Releases(channel,_) if channel != self.channel) {
-            return;
-        }
         if let Job::Verify(id) = &job {
             if result
                 .as_ref()
@@ -566,7 +587,14 @@ impl App {
         match result {
             Err(e) => {
                 match job {
-                    Job::Releases(..) => self.catalog_failed = true,
+                    Job::Releases(channel, _) => {
+                        if channel == self.channel {
+                            self.catalog_failed = true;
+                        }
+                        if let Some(catalog) = self.updates.catalogs.get_mut(&channel) {
+                            catalog.warning = Some(e.to_string());
+                        }
+                    }
                     Job::Lookup(_) => self.pin_state = PinState::Failed,
                     Job::Register { .. } if self.modal == Some(Modal::Register) => {
                         use crate::core::RegistrationField;
@@ -591,6 +619,8 @@ impl App {
                 if let Job::Preview { templates, .. } = job {
                     let retry = if templates {
                         "t"
+                    } else if self.updates.target.is_some() {
+                        "U"
                     } else if self.page == Page::Installed {
                         "k"
                     } else {
@@ -671,11 +701,18 @@ impl App {
                         return;
                     }
                     Outcome::Releases(catalog) => {
-                        self.catalog_failed = catalog.warning.is_some();
-                        self.catalog_incomplete = catalog.incomplete;
-                        if let Some(error) = catalog.warning {
+                        let Job::Releases(channel, _) = job else {
+                            return;
+                        };
+                        if let Some(error) = &catalog.warning {
                             self.log(format!("ERROR  Refresh releases · {error}"));
                         }
+                        if channel != self.channel {
+                            self.updates.catalogs.insert(channel, catalog);
+                            return;
+                        }
+                        self.catalog_failed = catalog.warning.is_some();
+                        self.catalog_incomplete = catalog.incomplete;
                         self.catalog_time = Some(catalog.timestamp);
                         if self
                             .local
@@ -685,7 +722,8 @@ impl App {
                             self.pin_state = PinState::Catalog;
                         }
                         let selected = self.selected().map(str::to_owned);
-                        self.releases = catalog.ids;
+                        self.releases.clone_from(&catalog.ids);
+                        self.updates.catalogs.insert(channel, catalog);
                         if self.page == Page::Available {
                             self.restore_row(selected.as_deref());
                         }
@@ -720,6 +758,7 @@ impl App {
                     Job::ProjectPin { .. }
                         | Job::Unpin
                         | Job::Select { .. }
+                        | Job::UpdateDefault { .. }
                         | Job::Register { .. }
                         | Job::Remove(_)
                 ) {
@@ -746,7 +785,13 @@ impl App {
     fn poll_editors(&mut self) {
         use crate::core::launch::Event;
         for i in (0..self.editors.len()).rev() {
-            match self.editors[i].poll() {
+            let event = self.editors[i].poll();
+            if matches!(event, Some(Event::Running | Event::Exit(Ok(_))))
+                && let Some((path, at)) = self.editors[i].pending_launch.take()
+            {
+                self.record_launch(&path, at);
+            }
+            match event {
                 None => (),
                 Some(Event::Running) => {
                     self.report(format!("{} is running", self.editors[i].id), false)
@@ -783,7 +828,9 @@ impl App {
         match msg {
             Msg::Focus(f) => self.focus = f,
             Msg::Choice(row) => {
-                if self.modal == Some(Modal::Downloads) {
+                if self.modal == Some(Modal::Updates) {
+                    self.updates.choice = row;
+                } else if self.modal == Some(Modal::Downloads) {
                     self.downloads.selected = self.downloads.items.get(row).map(|i| i.key);
                     self.dialog_error = None;
                     self.dialog_scroll = 0
@@ -805,6 +852,7 @@ impl App {
                         self.install_editor = true
                     }
                 }
+                'G' => self.updates.make_default = !self.updates.make_default,
                 'o' => self.open_after = !self.open_after,
                 'g' => self.form.discovery.godot = !self.form.discovery.godot,
                 'r' => self.form.discovery.remember = !self.form.discovery.remember,
@@ -812,6 +860,13 @@ impl App {
                 _ => (),
             },
             Msg::DialogAction(c) => match self.modal {
+                Some(Modal::Updates) if c == 'f' => return self.show_updates(true),
+                Some(Modal::Updates) if c == 'n' => self.choose_update(true),
+                Some(Modal::Notes) if c == 'b' => {
+                    let url = self.updates.url.clone()?;
+                    self.close();
+                    return Some(Job::Browser(url));
+                }
                 Some(Modal::Help) if c == 'D' => {
                     self.close();
                     self.open(Modal::Downloads)
@@ -916,6 +971,14 @@ impl App {
                 }
                 let from = self.modal;
                 self.close();
+                if matches!(from, Some(Modal::Notes | Modal::ReviewUpdate))
+                    && self.page == Page::Installed
+                {
+                    self.open(Modal::Updates)
+                }
+                if from == Some(Modal::Download) {
+                    self.updates.target = None;
+                }
                 if from == Some(Modal::Root) {
                     self.open(Modal::Discovery)
                 }
@@ -927,6 +990,24 @@ impl App {
                 let modal = self.modal?;
                 if self.pending_confirmation() {
                     return None;
+                }
+                if modal == Modal::Updates {
+                    self.choose_update(false);
+                    return None;
+                }
+                if modal == Modal::ReviewUpdate {
+                    let target = self.updates.target.take()?;
+                    self.close();
+                    if self.entry(&target).is_some() {
+                        self.report(
+                            "Build already installed · select it in Installed".into(),
+                            false,
+                        );
+                        return None;
+                    }
+                    let job = self.preview_download(target.clone(), false);
+                    self.updates.target = Some(target);
+                    return job;
                 }
                 if modal == Modal::Register {
                     let [id, binary, templates] = self
@@ -959,6 +1040,7 @@ impl App {
                         | Modal::ProjectPin
                         | Modal::ProjectUnpin
                         | Modal::OpenWarning
+                        | Modal::RunWarning
                         | Modal::OverrideWarning
                         | Modal::Root
                         | Modal::Dependencies
@@ -1009,7 +1091,8 @@ impl App {
         self.releases.is_empty() && self.catalog_time.is_none() && !self.catalog_failed
     }
     fn save_settings(&mut self) -> Option<Job> {
-        if self.downloads.busy() && self.form.directories_changed() {
+        let directories_changed = self.form.directories_changed();
+        if self.downloads.busy() && directories_changed {
             self.report(
                 "Wait for downloads before changing directories".into(),
                 true,
@@ -1024,6 +1107,9 @@ impl App {
                 self.form = settings::Form::new(&self.paths);
                 self.focus = FocusState::intent(["channel"]);
                 self.reset_catalog();
+                if directories_changed {
+                    self.updates = Default::default();
+                }
                 self.checks.clear();
                 self.report(
                     if changed {
@@ -1188,6 +1274,13 @@ impl App {
             return None;
         }
         let id = self.selected()?.to_owned();
+        if key == KeyCode::Char('U') && self.page == Page::Installed {
+            return self.show_updates(false);
+        }
+        if key == KeyCode::Char('n') && self.page == Page::Available {
+            self.show_notes(&id);
+            return None;
+        }
         if self.downloads.using(&id) && matches!(key, KeyCode::Char('d' | 'v')) {
             self.report(format!("{id} is in use · [D] Downloads"), true);
             return None;
@@ -1252,6 +1345,8 @@ impl App {
         if templates && self.downloads.find(&id, true).is_some_and(|i| i.pending()) {
             return self.key(KeyCode::Char('D'));
         }
+        self.updates.target = None;
+        self.updates.make_default = false;
         self.install_editor = !templates;
         self.install_templates = templates;
         self.open_after = false;
@@ -1371,12 +1466,24 @@ pub async fn start(paths: Paths) -> Result<()> {
         if app.quitting && task.is_none() && !app.downloads.busy() {
             break;
         }
-        if !app.quitting
-            && task.is_none()
+        let allow_followups = !app.quitting
             && matches!(
                 app.modal,
                 None | Some(Modal::Downloads | Modal::Help | Modal::Paths)
-            )
+            );
+        if allow_followups
+            && task.is_none()
+            && let Some(job) = app.default_job()
+        {
+            revision = app.library_revision;
+            app.begin(&job);
+            task = Some((
+                job.clone(),
+                tokio::spawn(job.run(app.paths.clone(), tx.clone())),
+            ));
+        }
+        if allow_followups
+            && task.is_none()
             && let Some((project, id)) = app.followups.pop_front()
         {
             if app.projects.rows.iter().any(|p| p.path == project.path)
@@ -1385,7 +1492,7 @@ pub async fn start(paths: Paths) -> Result<()> {
                 let job = Job::OpenProject {
                     project: Box::new(project),
                     id,
-                    temporary: false,
+                    mode: Mode::Editor,
                 };
                 app.begin(&job);
                 task = Some((

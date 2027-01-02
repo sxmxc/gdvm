@@ -218,6 +218,41 @@ impl App {
         }
         true
     }
+    pub fn record_launch(&mut self, path: &std::path::Path, at: i64) {
+        let Some(reg) = self
+            .projects
+            .registry
+            .projects
+            .iter_mut()
+            .find(|r| projects::same(&r.path, path))
+        else {
+            return;
+        };
+        if reg.last_launch >= Some(at) {
+            return;
+        }
+        reg.last_launch = Some(at);
+        // A discovery snapshot started before the launch must not erase it.
+        if self.projects.scanning() {
+            self.projects.refresh(false);
+        }
+        if !self.projects.readonly
+            && let Err(e) = self.projects.registry.save(&self.paths)
+        {
+            self.report(format!("Cannot save launch history · {e:#}"), true);
+        }
+    }
+    pub fn last_launch(&self, p: &Project) -> String {
+        self.projects
+            .registry
+            .projects
+            .iter()
+            .find(|r| projects::same(&r.path, &p.path))
+            .and_then(|r| r.last_launch)
+            .and_then(|s| time::OffsetDateTime::from_unix_timestamp(s).ok())
+            .map(|t| format!("{} {:02}:{:02} UTC", t.date(), t.hour(), t.minute()))
+            .unwrap_or_else(|| "Unknown".into())
+    }
     pub fn selected_project(&self) -> Option<&Project> {
         self.projects.get(self.selected()?)
     }
@@ -327,24 +362,34 @@ impl App {
                 }
                 self.report("Templates require a working official editor.".into(), true)
             }
-            KeyCode::Char('R') | KeyCode::Enter => {
-                let id = id?;
+            KeyCode::Char('R' | 'g') | KeyCode::Enter => {
+                let game = key == KeyCode::Char('g');
+                let Some(id) = id else {
+                    self.report("Choose a project pin or global default first.".into(), true);
+                    return None;
+                };
                 if self.usable(&id) {
                     if key == KeyCode::Char('R') {
                         return None;
                     }
                     if self.compatibility(&p, &id).is_some() {
                         self.projects.engine = Some(id);
-                        self.open(Modal::OpenWarning)
+                        self.open(if game {
+                            Modal::RunWarning
+                        } else {
+                            Modal::OpenWarning
+                        })
                     } else {
                         return Some(Job::OpenProject {
                             project: Box::new(p),
                             id,
-                            temporary: false,
+                            mode: if game { Mode::Game } else { Mode::Editor },
                         });
                     }
                 } else if self.entry(&id).is_some() {
                     self.report(format!("{id} unavailable · check Installed [P]"), true)
+                } else if game {
+                    self.report(format!("Missing editor {id} · [Enter] Review setup"), true)
                 } else if github::channel(&id) == "CUSTOM" || key == KeyCode::Char('R') {
                     self.open(Modal::Register);
                     self.inputs[0] = InputState::new(id);
@@ -408,16 +453,20 @@ impl App {
                     return Some(Job::OpenProject {
                         project: Box::new(p),
                         id,
-                        temporary: true,
+                        mode: Mode::OpenWith,
                     });
                 }
             }
-            Modal::OpenWarning | Modal::OverrideWarning => {
+            Modal::OpenWarning | Modal::RunWarning | Modal::OverrideWarning => {
                 self.close();
                 return Some(Job::OpenProject {
                     project: Box::new(self.projects.subject.clone()?),
                     id: self.projects.engine.clone()?,
-                    temporary: modal == Modal::OverrideWarning,
+                    mode: match modal {
+                        Modal::OverrideWarning => Mode::OpenWith,
+                        Modal::RunWarning => Mode::Game,
+                        _ => Mode::Editor,
+                    },
                 });
             }
             Modal::ProjectPin | Modal::ProjectUnpin => {

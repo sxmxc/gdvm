@@ -138,6 +138,17 @@ pub(super) fn browser(ctx: &mut Surface<'_>, app: &App, area: Rect) {
             )
         }
     }
+    let last = app.last_launch(p);
+    let label = "Last GDVM launch";
+    if width < label.len() + 2 + last.len() {
+        lines.push(Line::from(label.fg(ui.controls.muted_foreground)));
+        lines.push(Line::raw(last));
+    } else {
+        lines.push(Line::from(vec![
+            format!("{label}  ").fg(ui.controls.muted_foreground),
+            last.fg(ui.controls.foreground),
+        ]));
+    }
     lines.push(Line::from(
         "Project directory".fg(ui.controls.muted_foreground),
     ));
@@ -154,7 +165,10 @@ pub(super) fn browser(ctx: &mut Surface<'_>, app: &App, area: Rect) {
         .clone()
         .or_else(|| id.and_then(|id| app.compatibility(p, id)))
     {
-        lines.push(Line::from(middle(&warning, width).fg(ui.controls.warning)))
+        lines.insert(
+            1,
+            Line::from(middle(&warning, width).fg(ui.controls.warning)),
+        )
     }
     let [info, primary, second, third, lower, manage] = Layout::vertical([
         Min(0),
@@ -184,6 +198,13 @@ pub(super) fn browser(ctx: &mut Surface<'_>, app: &App, area: Rect) {
     if p.owns_pin() {
         action(ctx, 'u', "[u] Unpin", unpin, false)
     }
+    let primary = if good {
+        let [open, run] = Layout::horizontal([Min(0), Length(10)]).areas(primary);
+        action(ctx, 'g', "[g] Run", run, false);
+        open
+    } else {
+        primary
+    };
     let label = if good {
         "[Enter] Open editor"
     } else if id.is_none() {

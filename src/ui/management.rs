@@ -170,6 +170,21 @@ pub fn install(ctx: &mut Surface<'_>, area: Rect) {
             )
         ))
     }
+    if app.updates.target.as_ref() == Some(&p.id) {
+        let old = app.dialog_id.as_deref().unwrap_or_default();
+        ctx.paint_widget(
+            format!("Keep {old} and all existing pins").fg(ui.controls.primary),
+            project,
+        );
+        let global = app.global.as_deref().unwrap_or("none");
+        toggle(
+            ctx,
+            launch,
+            'G',
+            format!("Make global default after install (current · {global})"),
+            app.updates.make_default,
+        );
+    }
     if let Some(proj) = &app.setup {
         let warning = app.compatibility(proj, &p.id).unwrap_or_default();
         ctx.paint_widget(
@@ -201,7 +216,7 @@ pub fn install(ctx: &mut Surface<'_>, area: Rect) {
     }
     ctx.paint_widget(Paragraph::new(text.join("\n")), details);
 }
-fn command(ctx: &mut Surface<'_>, key: char, text: &str, area: Rect) {
+pub(super) fn command(ctx: &mut Surface<'_>, key: char, text: &str, area: Rect) {
     let ui = Theme::new(ctx.state().theme());
     ctx.component(
         format!("action-{key}"),
@@ -269,6 +284,39 @@ pub fn list(ctx: &mut Surface<'_>, kind: Modal, area: Rect) -> u16 {
     let mut selected = app.projects.choice;
     let mut max = 0;
     let (table, rows, empty) = match kind {
+        Modal::Updates => {
+            let [title, table, actions] =
+                Layout::vertical([Length(3), Min(1), Length(1)]).areas(area);
+            let status = match app.update_catalog(id) {
+                Some(c) if c.stale() && app.catalog_loading => {
+                    "Stale or incomplete catalog · checking GitHub…"
+                }
+                _ if app.catalog_loading => "Checking GitHub…",
+                None => "No catalog · [f] Retry · see Activity for errors",
+                Some(c) if c.stale() => "Stale or incomplete catalog · [f] Refresh",
+                _ => "Same channel and edition · current platform",
+            };
+            ctx.paint_widget(Paragraph::new(format!("{id}\n{status}")).bold(), title);
+            let [notes, refresh] = Layout::horizontal([Fill(1); 2]).areas(actions);
+            let candidates = app.candidates(id);
+            if !candidates.is_empty() {
+                command(ctx, 'n', "[n] Release notes", notes);
+            }
+            command(ctx, 'f', "[f] Refresh", refresh);
+            selected = app.updates.choice;
+            (
+                table,
+                candidates
+                    .iter()
+                    .map(|(kind, next)| format!("{:<14}{next}", format!("{kind:?}")))
+                    .collect(),
+                if app.update_catalog(id).is_some() {
+                    "No newer uninstalled builds found."
+                } else {
+                    ""
+                },
+            )
+        }
         Modal::Downloads => {
             let [heading, table, details, commands] =
                 Layout::vertical([Length(1), Min(2), Length(4), Length(1)]).areas(area);
@@ -477,6 +525,10 @@ pub fn list(ctx: &mut Surface<'_>, kind: Modal, area: Rect) -> u16 {
 }
 pub fn navigate(kind: Modal, key: KeyCode, app: &App, max: u16) -> Option<Msg> {
     let (selected, len) = match kind {
+        Modal::Updates => (
+            app.updates.choice,
+            app.candidates(app.dialog_id.as_deref()?).len(),
+        ),
         Modal::Downloads => (app.downloads.selection(), app.downloads.items.len()),
         Modal::Discovery => (app.projects.choice, app.form.discovery.roots.len()),
         Modal::ChoosePin | Modal::OpenWith => (app.projects.choice, app.choices().len()),
@@ -494,7 +546,7 @@ pub fn navigate(kind: Modal, key: KeyCode, app: &App, max: u16) -> Option<Msg> {
             if len > 0
                 && matches!(
                     kind,
-                    Modal::ChoosePin | Modal::OpenWith | Modal::Dependencies
+                    Modal::Updates | Modal::ChoosePin | Modal::OpenWith | Modal::Dependencies
                 ) =>
         {
             return Some(Msg::Accept);

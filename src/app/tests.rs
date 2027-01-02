@@ -139,6 +139,7 @@ fn edition_and_text_filters_combine() -> Result<()> {
     app.finish(
         Job::Releases(Channel::Stable, false),
         Ok(Outcome::Releases(github::Catalog {
+            notes: Default::default(),
             incomplete: false,
             ids: vec![
                 "4.4-stable".into(),
@@ -790,6 +791,7 @@ fn failed_catalog_is_distinct_from_empty_and_filters_are_per_tab() -> Result<()>
     app.finish(
         retry,
         Ok(Outcome::Releases(github::Catalog {
+            notes: Default::default(),
             incomplete: false,
             ids: vec!["4.8-stable".into(), "4.7-stable".into()],
             timestamp: SystemTime::now() - Duration::from_secs(7200),
@@ -807,6 +809,7 @@ fn failed_catalog_is_distinct_from_empty_and_filters_are_per_tab() -> Result<()>
     app.finish(
         Job::Releases(Channel::Stable, true),
         Ok(Outcome::Releases(github::Catalog {
+            notes: Default::default(),
             incomplete: false,
             ids: vec![],
             timestamp: SystemTime::now(),
@@ -1243,6 +1246,7 @@ fn partial_catalog_is_searchable_and_marked() -> Result<()> {
     app.finish(
         job,
         Ok(Outcome::Releases(github::Catalog {
+            notes: Default::default(),
             ids: vec!["4.9-stable".into(), "4.4-stable-mono".into()],
             timestamp: SystemTime::now(),
             incomplete: true,
@@ -1665,7 +1669,7 @@ async fn open_with_and_changed_requirements_do_not_rewrite_preferences() -> Resu
     let stale = Job::OpenProject {
         project: Box::new(p),
         id: editor.id,
-        temporary: false,
+        mode: Mode::Editor,
     };
     paths.cwd = paths.root.clone();
     fs::write(dir.join(".godot-version"), "4.6")?;
@@ -1999,5 +2003,182 @@ async fn empty_views_discovery_settings_and_project_search() -> Result<()> {
     app.key(KeyCode::Enter);
     assert!(app.modal == Some(Modal::Register));
     assert_eq!(app.inputs[0].value(), "studio-nightly");
+    Ok(())
+}
+
+#[cfg(unix)]
+#[tokio::test]
+async fn run_game_uses_project_root_and_only_records_successful_starts() -> Result<()> {
+    use std::fs;
+    let (_tmp, mut paths) = fixture()?;
+    paths.settings.discovery.godot = false;
+    let a = project_at(&paths, "A", "")?;
+    let b = project_at(&paths, "B", "")?;
+    fs::copy(a.join("project.godot"), b.join("project.godot"))?;
+    let pin = a.parent().unwrap().join(".godot-version");
+    fs::write(&pin, "4.5")?;
+    let build = managed(&paths, "4.5-stable")?;
+    let other = managed(&paths, "4.6-stable")?;
+    paths.select(&other.id, false)?;
+    fs::write(
+        &build.binary,
+        "#!/bin/sh\ntest $# = 0 || exit 1\npwd > ran\n",
+    )?;
+    let mut registry = crate::core::projects::Registry::default();
+    registry.register(&a);
+    registry.register(&b);
+    registry.save(&paths)?;
+    let mut app = App::new(paths.clone());
+    scan(&mut app).await;
+    app.update(Msg::Tab(Page::Projects));
+    assert!(compact(&app).contains("[g] Run"));
+    assert_eq!(app.last_launch(app.selected_project().unwrap()), "Unknown");
+    for success in [true, false] {
+        if !success {
+            fs::write(&build.binary, "#!/bin/sh\nexit 5\n")?;
+            app.row = 1;
+        }
+        let job = app.key(KeyCode::Char('g')).unwrap();
+        run_job(&mut app, job).await;
+        for _ in 0..200 {
+            app.poll_editors();
+            if app.editors.is_empty() {
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+        assert!(app.editors.is_empty());
+        assert_eq!(
+            app.last_launch(app.selected_project().unwrap()) != "Unknown",
+            success
+        );
+    }
+    assert_eq!(
+        fs::read_to_string(a.join("ran"))?.trim(),
+        a.to_str().unwrap()
+    );
+    assert_eq!(fs::read_to_string(pin)?, "4.5");
+    assert_eq!(paths.global()?, Some(other.id));
+    let mut app = App::new(paths);
+    scan(&mut app).await;
+    assert!(app.last_launch(&app.projects.rows[0]).ends_with("UTC"));
+    assert_eq!(app.last_launch(&app.projects.rows[1]), "Unknown");
+    Ok(())
+}
+
+#[test]
+fn updates_are_numeric_scoped_and_available_from_legacy_cache() -> Result<()> {
+    use crate::core::version::Upgrade::*;
+    use serde_json::json;
+    let (_tmp, paths) = fixture()?;
+    let id = "4.4.2-stable-mono";
+    managed(&paths, id)?;
+    let beta = "4.5-beta2";
+    managed(&paths, beta)?;
+    let binary = paths.cwd.join("custom");
+    make_editor(&binary)?;
+    paths.register("4.3-stable", &binary, None)?;
+    let release = |id: &str| {
+        json!({
+            "tag_name":id.trim_end_matches("-mono"),
+            "assets":[{"name":github::filename(id,false).unwrap(), "browser_download_url":"https://example.invalid"}]
+        })
+    };
+    let rows = [
+        release("4.4.9-stable-mono"),
+        release("4.4.10-stable-mono"),
+        release("4.4.11-stable"),
+        release("4.9-stable-mono"),
+        release("4.10-stable-mono"),
+        release("5.0-stable-mono"),
+        json!({"tag_name":"6.0-stable","assets":[]}),
+        release("4.5-beta9"),
+        release("4.5-beta10"),
+        release("4.5-rc1"),
+    ];
+    for file in ["releases.json", "pre-releases.json"] {
+        crate::core::paths::save(&paths.cache().join(file), serde_json::to_vec(&rows)?)?;
+    }
+    let mut app = App::new(paths);
+    assert_eq!(
+        app.candidates(id),
+        [
+            (Patch, "4.4.10-stable-mono"),
+            (Minor, "4.10-stable-mono"),
+            (Major, "5.0-stable-mono")
+        ]
+    );
+    assert_eq!(app.candidates(beta), [(Prerelease, "4.5-beta10")]);
+    assert!(app.candidates("4.3-stable").is_empty());
+    app.restore_row(Some(id));
+    app.updates
+        .catalogs
+        .get_mut(&Channel::Stable)
+        .unwrap()
+        .timestamp = SystemTime::UNIX_EPOCH;
+    assert!(compact(&app).contains("stale"));
+    assert!(matches!(
+        app.key(KeyCode::Char('U')),
+        Some(Job::Releases(Channel::Stable, false))
+    ));
+    app.update(Msg::DialogAction('n'));
+    assert!(compact(&app).contains("No release notes"));
+    assert!(
+        matches!(app.update(Msg::DialogAction('b')), Some(Job::Browser(url)) if url == "https://github.com/godotengine/godot/releases/tag/4.4.10-stable")
+    );
+    Ok(())
+}
+
+#[tokio::test]
+async fn update_keeps_pins_and_only_changes_default_after_success() -> Result<()> {
+    use std::fs;
+    let old = "4.5-stable";
+    let new = "4.5.1-stable";
+    for case in ["keep", "switch", "changed", "failed", "cancelled"] {
+        let (_tmp, paths) = fixture()?;
+        managed(&paths, old)?;
+        paths.select(old, false)?;
+        fs::write(paths.cwd.join(".godot-version"), "4.5")?;
+        cached_fixture(&paths, new, false, true)?;
+        cached_fixture(&paths, new, true, case != "failed")?;
+        let row = fs::read_to_string(paths.cache().join(format!("{new}.json")))?;
+        fs::write(paths.cache().join("releases.json"), format!("[{row}]"))?;
+        let mut app = App::new(paths.clone());
+        app.key(KeyCode::Char('U'));
+        app.update(Msg::Accept);
+        assert!(compact(&app).contains("Current pin"));
+        let preview = app.update(Msg::Accept).unwrap();
+        run_job(&mut app, preview).await;
+        assert!(!app.updates.make_default);
+        app.update(Msg::Toggle('t'));
+        if case != "keep" {
+            app.update(Msg::Toggle('G'));
+        }
+        app.update(Msg::Accept);
+        assert_eq!(app.downloads.queued(), 2);
+        assert!(app.default_job().is_none());
+        if case == "cancelled" {
+            let key = app.downloads.items[0].key;
+            app.cancel_item(key);
+        }
+        if case == "changed" {
+            paths.set_global(None)?;
+        }
+        drain_queue(&mut app).await;
+        let change = app.default_job();
+        assert_eq!(change.is_some(), matches!(case, "switch" | "changed"));
+        if let Some(job) = change {
+            run_job(&mut app, job).await;
+        }
+        let expected = match case {
+            "changed" => None,
+            "switch" => Some(new),
+            _ => Some(old),
+        };
+        assert_eq!(paths.global()?.as_deref(), expected, "{case}");
+        assert_eq!(paths.local()?.as_deref(), Some("4.5"));
+        assert!(paths.load(old).is_ok());
+        assert_eq!(paths.load(new).is_ok(), case != "cancelled");
+    }
     Ok(())
 }

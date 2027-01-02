@@ -45,6 +45,21 @@ impl Version {
         Some(Self(major, minor, patch, stage))
     }
 
+    pub fn upgrade(self, next: Self) -> Option<Upgrade> {
+        if next <= self || self.channel() != next.channel() {
+            return None;
+        }
+        Some(if self.3 != Stage::Stable {
+            Upgrade::Prerelease
+        } else if self.0 != next.0 {
+            Upgrade::Major
+        } else if self.1 != next.1 {
+            Upgrade::Minor
+        } else {
+            Upgrade::Patch
+        })
+    }
+
     pub fn series(self) -> (u32, u32) {
         (self.0, self.1)
     }
@@ -57,6 +72,14 @@ impl Version {
             Stage::Stable => "STABLE",
         }
     }
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord)]
+pub enum Upgrade {
+    Patch,
+    Minor,
+    Major,
+    Prerelease,
 }
 
 // Reverse only the release order. Keep Standard first, and custom IDs last.

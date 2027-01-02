@@ -1,6 +1,7 @@
 use crate::core::{
     github,
     installer::{self, Progress},
+    launch::Mode,
     paths::{Paths, PinReferences, free_space},
     projects::{Project, expand},
     verifier,
@@ -39,13 +40,18 @@ pub(super) enum Job {
     OpenProject {
         project: Box<Project>,
         id: String,
-        temporary: bool,
+        mode: Mode,
     },
     ProjectPin {
         project: Box<Project>,
         id: Option<String>,
     },
     Folder(PathBuf),
+    Browser(String),
+    UpdateDefault {
+        id: String,
+        previous: Option<String>,
+    },
     Select {
         id: String,
         local: bool,
@@ -193,13 +199,21 @@ impl Job {
             Self::Launch(id) => format!("Launch {id}"),
             Self::InspectProject(_) => "Check project".into(),
             Self::InspectRoot(_) => "Check directory".into(),
+            Self::Browser(_) => "Open release in browser".into(),
             Self::Folder(_) => "Open folder".into(),
+            Self::OpenProject {
+                id,
+                project,
+                mode: Mode::Game,
+            } => format!("Run {} with {id}", project.meta.name),
             Self::OpenProject { id, project, .. } => {
                 format!("Launch {} with {id}", project.meta.name)
             }
             Self::ProjectPin { .. } => "Change project pin".into(),
             Self::Select { id, local: true } => format!("Pin {id} in .godot-version"),
-            Self::Select { id, local: false } => format!("Set global default to {id}"),
+            Self::Select { id, local: false } | Self::UpdateDefault { id, .. } => {
+                format!("Set global default to {id}")
+            }
             Self::Register { id, .. } => format!("Register {id}"),
             Self::Verify(id) => format!("Verify SHA-512 for {id}"),
             Self::Remove(id) => format!("Remove {id}"),
@@ -286,9 +300,16 @@ impl Job {
                 })
                 .await?;
             }
-            Self::Folder(path) => {
+            Self::Folder(_) | Self::Browser(_) => {
                 return tokio::task::spawn_blocking(move || {
-                    anyhow::ensure!(path.is_dir(), "Project directory missing");
+                    let path = match self {
+                        Self::Folder(path) => {
+                            anyhow::ensure!(path.is_dir(), "Project directory missing");
+                            path.into_os_string()
+                        }
+                        Self::Browser(url) => url.into(),
+                        _ => unreachable!(),
+                    };
                     let program = if cfg!(windows) {
                         "explorer.exe"
                     } else if cfg!(target_os = "macos") {
@@ -302,20 +323,16 @@ impl Job {
                         .stdout(std::process::Stdio::null())
                         .stderr(std::process::Stdio::null())
                         .status()
-                        .context("Cannot open file manager")?;
+                        .context("Cannot open system handler")?;
                     anyhow::ensure!(
                         status.success() || cfg!(windows),
-                        "File manager unavailable"
+                        "System handler unavailable"
                     );
                     Ok(Outcome::OpenedFolder)
                 })
                 .await?;
             }
-            Self::OpenProject {
-                project,
-                id,
-                temporary,
-            } => {
+            Self::OpenProject { project, id, mode } => {
                 return tokio::task::spawn_blocking(move || {
                     let actual = Project::inspect(&paths, &project.path);
                     let global = paths.global()?.map(|g| paths.resolve_id(&g));
@@ -326,7 +343,7 @@ impl Job {
                         "Launch cancelled. Project unavailable or moved."
                     );
                     anyhow::ensure!(
-                        temporary
+                        mode == Mode::OpenWith
                             || (actual.pin == project.pin
                                 && actual.engine(global.as_deref()) == Some(&id)),
                         "Launch cancelled. Project requirement changed."
@@ -335,7 +352,11 @@ impl Job {
                         actual.meta.warning(&id, false) == project.meta.warning(&id, false),
                         "Launch cancelled. Compatibility changed."
                     );
-                    Ok(Outcome::Spawned(paths.launch_at(&id, Some(&actual.path))?))
+                    Ok(Outcome::Spawned(paths.launch_at(
+                        &id,
+                        Some(&actual.path),
+                        mode,
+                    )?))
                 })
                 .await?;
             }
@@ -367,6 +388,17 @@ impl Job {
                 return Ok(Outcome::Releases(
                     github::available(&paths, channel, force).await?,
                 ));
+            }
+            Self::UpdateDefault { id, previous } => {
+                anyhow::ensure!(
+                    paths.global()?.map(|raw| paths.resolve_id(&raw)) == previous,
+                    "Global default changed during installation. Select the new default manually."
+                );
+                anyhow::ensure!(
+                    !paths.load(&id)?.custom,
+                    "Update replaced by a custom build"
+                );
+                paths.select(&id, false)?;
             }
             Self::Select { id, local } => paths.select(&id, local)?,
             Self::Register {
