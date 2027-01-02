@@ -1,5 +1,7 @@
 pub mod downloads;
 mod job;
+pub mod library;
+mod palette;
 mod projects;
 pub mod settings;
 mod updates;
@@ -83,6 +85,10 @@ impl Flavor {
 
 #[derive(Copy, Clone, PartialEq)]
 pub enum Modal {
+    Storage,
+    Cleanup,
+    Criteria,
+    Palette,
     Help,
     Notes,
     Updates,
@@ -117,6 +123,7 @@ impl Modal {
         matches!(
             self,
             Self::Delete
+                | Self::Cleanup
                 | Self::Clear
                 | Self::Conflict
                 | Self::Pin
@@ -146,6 +153,7 @@ pub enum Msg {
     Channel(usize),
     Theme(usize),
     Command(bool),
+    DiscardArchives(bool),
     Move(usize, usize),
     Edit(usize, InputState),
     ScrollDialog(u16),
@@ -160,6 +168,7 @@ pub const REGISTER_FIELDS: [&str; 3] = [
 
 #[derive(Default)]
 pub struct Filter {
+    pub criteria: library::Criteria,
     pub query: String,
     pub flavor: Flavor,
 }
@@ -171,6 +180,8 @@ pub struct Notice {
 }
 
 pub struct App {
+    pub view: library::LibraryView,
+    pub pin_unknown: bool,
     pub paths: Paths,
     pub builds: Vec<Entry>,
     pub releases: Vec<String>,
@@ -226,6 +237,8 @@ impl App {
     pub fn new(mut paths: Paths) -> Self {
         let command = paths.maintain_command();
         let mut app = Self {
+            view: Default::default(),
+            pin_unknown: false,
             form: settings::Form::new(&paths),
             channel: paths.settings.channel,
             paths,
@@ -278,6 +291,10 @@ impl App {
             notice: None,
         };
         app.refresh();
+        match library::History::load(&app.paths) {
+            Ok(h) => app.view.history = h,
+            Err(e) => app.report(format!("Cannot read build history · {e:#}"), true),
+        }
         for channel in Channel::ALL {
             if app
                 .builds
@@ -437,6 +454,8 @@ impl App {
                 ));
             }
         }
+        self.invalidate_sizes();
+        self.pin_unknown = library.pin.is_err();
         self.builds = library.builds;
         self.downloads.reconcile(&self.paths, &self.builds);
         self.global = library.global;
@@ -484,6 +503,7 @@ impl App {
                     Flavor::Mono => id.ends_with("-mono"),
                 }
         });
+        self.filter_ids(&mut ids);
         ids
     }
     pub fn selected(&self) -> Option<&str> {
@@ -496,6 +516,12 @@ impl App {
         self.dialog_scroll = 0;
         if modal == Modal::Register && self.missing_pin() && !self.broken_pin() {
             self.inputs[0] = InputState::new(self.pin_raw.as_deref().unwrap_or_default());
+        }
+        if matches!(modal, Modal::Criteria | Modal::Palette) {
+            self.view.choice = 0;
+        }
+        if modal == Modal::Criteria {
+            self.view.draft = self.filter().criteria;
         }
         if modal == Modal::Filter {
             self.inputs[0] = InputState::new(&self.filter().query)
@@ -512,7 +538,10 @@ impl App {
             ]),
             Modal::Root => FocusState::intent(["dialog", "Directory"]),
             Modal::ProjectPath => FocusState::intent(["dialog", "Project path"]),
-            Modal::Updates
+            Modal::Palette => FocusState::intent(["dialog", "Command"]),
+            Modal::Criteria
+            | Modal::Storage
+            | Modal::Updates
             | Modal::ChoosePin
             | Modal::OpenWith
             | Modal::Downloads
@@ -612,6 +641,10 @@ impl App {
                     {
                         self.dialog_error = Some((0, format!("{e:#}")))
                     }
+                    Job::Storage if matches!(self.modal, Some(Modal::Storage | Modal::Clear)) => {
+                        self.close()
+                    }
+                    Job::Remove(..) | Job::Clear(_) => self.refresh(),
                     Job::InspectRemoval { .. } if self.modal == Some(Modal::Delete) => self.close(),
                     _ => (),
                 }
@@ -682,12 +715,27 @@ impl App {
                         self.log(format!("·  {}", self.pin_message()));
                         return;
                     }
+                    Outcome::Storage(inventory) => {
+                        self.set_inventory(inventory);
+                        if self.modal == Some(Modal::Storage) {
+                            self.view.choice = self
+                                .view
+                                .inventory
+                                .parts
+                                .iter()
+                                .position(|p| Some(&p.id) == self.dialog_id.as_ref())
+                                .unwrap_or(0);
+                        }
+                        return;
+                    }
                     Outcome::Removal {
+                        inventory,
                         global,
                         references,
                         affected,
                     } => {
                         if self.modal == Some(Modal::Delete) {
+                            self.set_inventory(inventory);
                             self.global = global;
                             self.references = Some(references);
                             self.affected = affected;
@@ -707,8 +755,10 @@ impl App {
                         if let Some(error) = &catalog.warning {
                             self.log(format!("ERROR  Refresh releases · {error}"));
                         }
+                        let selected = self.selected().map(str::to_owned);
                         if channel != self.channel {
                             self.updates.catalogs.insert(channel, catalog);
+                            self.restore_row(selected.as_deref());
                             return;
                         }
                         self.catalog_failed = catalog.warning.is_some();
@@ -721,12 +771,9 @@ impl App {
                         {
                             self.pin_state = PinState::Catalog;
                         }
-                        let selected = self.selected().map(str::to_owned);
                         self.releases.clone_from(&catalog.ids);
                         self.updates.catalogs.insert(channel, catalog);
-                        if self.page == Page::Available {
-                            self.restore_row(selected.as_deref());
-                        }
+                        self.restore_row(selected.as_deref());
                         return;
                     }
                     Outcome::Changed(library) => library,
@@ -734,12 +781,16 @@ impl App {
                 let message = match &job {
                     Job::Select { id, local: true } => format!("Pinned {id} to this folder."),
                     Job::Unpin => "Removed this folder’s pin.".into(),
+                    Job::Remove(..) | Job::Clear(_) => format!(
+                        "Cleanup complete · {} bytes removed",
+                        library.freed.unwrap_or_default()
+                    ),
                     _ => format!("{} complete", job.label()),
                 };
                 if matches!(job, Job::Refresh) {
                     self.checks.clear();
                 }
-                if let Job::Remove(id) = &job {
+                if let Job::Remove(id, _) = &job {
                     self.checks.remove(id);
                     self.damaged_templates.remove(id);
                 }
@@ -760,7 +811,7 @@ impl App {
                         | Job::Select { .. }
                         | Job::UpdateDefault { .. }
                         | Job::Register { .. }
-                        | Job::Remove(_)
+                        | Job::Remove(..)
                 ) {
                     self.projects.refresh(false)
                 }
@@ -786,10 +837,13 @@ impl App {
         use crate::core::launch::Event;
         for i in (0..self.editors.len()).rev() {
             let event = self.editors[i].poll();
-            if matches!(event, Some(Event::Running | Event::Exit(Ok(_))))
-                && let Some((path, at)) = self.editors[i].pending_launch.take()
-            {
-                self.record_launch(&path, at);
+            if matches!(event, Some(Event::Running | Event::Exit(Ok(_)))) {
+                if let Some(at) = self.editors[i].pending_build.take() {
+                    self.change_history(self.editors[i].id.clone(), Some(at));
+                }
+                if let Some((path, at)) = self.editors[i].pending_launch.take() {
+                    self.record_launch(&path, at);
+                }
             }
             match event {
                 None => (),
@@ -828,7 +882,12 @@ impl App {
         match msg {
             Msg::Focus(f) => self.focus = f,
             Msg::Choice(row) => {
-                if self.modal == Some(Modal::Updates) {
+                if matches!(
+                    self.modal,
+                    Some(Modal::Storage | Modal::Palette | Modal::Criteria)
+                ) {
+                    self.view.choice = row;
+                } else if self.modal == Some(Modal::Updates) {
                     self.updates.choice = row;
                 } else if self.modal == Some(Modal::Downloads) {
                     self.downloads.selected = self.downloads.items.get(row).map(|i| i.key);
@@ -860,6 +919,24 @@ impl App {
                 _ => (),
             },
             Msg::DialogAction(c) => match self.modal {
+                Some(Modal::Delete)
+                    if self.references.is_some()
+                        && self.components().any(|p| p.kind.key() == c) =>
+                {
+                    if !self.view.extras.remove(&c) {
+                        self.view.extras.insert(c);
+                    }
+                }
+                Some(Modal::Criteria) => {
+                    let i = self.view.choice;
+                    if c == 'r' {
+                        self.view.draft = Default::default();
+                    } else if i < library::STATES.len() {
+                        self.view.draft.flags[i] ^= true;
+                    } else if let Some(sort) = library::Sort::ALL.get(i - library::STATES.len()) {
+                        self.view.draft.sort = *sort;
+                    }
+                }
                 Some(Modal::Updates) if c == 'f' => return self.show_updates(true),
                 Some(Modal::Updates) if c == 'n' => self.choose_update(true),
                 Some(Modal::Notes) if c == 'b' => {
@@ -935,6 +1012,7 @@ impl App {
                 }
                 self.form.fields[i] = value;
             }
+            Msg::DiscardArchives(value) => self.form.discard_archives = value,
             Msg::Command(value) => self.form.command = value,
             Msg::Channel(i) => self.form.channel = Channel::ALL[i],
             Msg::Theme(i) => self.form.theme = ThemeChoice::ALL[i],
@@ -954,6 +1032,9 @@ impl App {
                 if self.modal == Some(Modal::ProjectPath) && self.inputs[i].value() != value.value()
                 {
                     self.projects.detected = None
+                }
+                if self.modal == Some(Modal::Palette) && self.inputs[i].value() != value.value() {
+                    self.view.choice = 0;
                 }
                 self.inputs[i] = value;
                 self.notice = None;
@@ -976,6 +1057,9 @@ impl App {
                 {
                     self.open(Modal::Updates)
                 }
+                if from == Some(Modal::Cleanup) {
+                    self.open(Modal::Storage);
+                }
                 if from == Some(Modal::Download) {
                     self.updates.target = None;
                 }
@@ -990,6 +1074,12 @@ impl App {
                 let modal = self.modal?;
                 if self.pending_confirmation() {
                     return None;
+                }
+                if modal == Modal::Storage {
+                    return self.review_storage();
+                }
+                if modal == Modal::Palette {
+                    return self.execute_command();
                 }
                 if modal == Modal::Updates {
                     self.choose_update(false);
@@ -1051,8 +1141,18 @@ impl App {
                 match modal {
                     Modal::Help | Modal::Paths => (),
                     Modal::Conflict => return self.save_settings(),
-                    Modal::Clear => return Some(Job::Clear),
-                    Modal::Delete => return Some(Job::Remove(self.dialog_id.clone()?)),
+                    Modal::Clear => return Some(Job::Clear(self.view.inventory.archives())),
+                    Modal::Delete => {
+                        return Some(Job::Remove(self.dialog_id.clone()?, self.removal_parts()));
+                    }
+                    Modal::Cleanup => {
+                        let part = self.view.inventory.parts.get(self.view.choice)?.clone();
+                        return Some(Job::Remove(part.id.clone(), vec![part]));
+                    }
+                    Modal::Criteria => {
+                        self.filter_mut().criteria = self.view.draft;
+                        self.restore_row(self.dialog_id.clone().as_deref());
+                    }
                     Modal::Pin => {
                         return Some(Job::Select {
                             id: self.dialog_id.clone()?,
@@ -1068,8 +1168,7 @@ impl App {
                     }
                     Modal::Filter => {
                         self.filter_mut().query = self.inputs[0].value().trim().to_owned();
-                        self.row = 0;
-                        self.scroll = 0;
+                        self.restore_row(self.dialog_id.clone().as_deref());
                     }
                     _ => (),
                 }
@@ -1171,7 +1270,8 @@ impl App {
                 if self.downloads.busy() {
                     self.report("Cache in use by downloads".into(), true)
                 } else {
-                    self.open(Modal::Clear)
+                    self.open(Modal::Clear);
+                    return Some(Job::Storage);
                 }
                 return None;
             }
@@ -1202,6 +1302,7 @@ impl App {
                         self.projects.choice = 0;
                         self.open(Modal::Discovery)
                     }
+                    KeyCode::Char('x') => self.form.discard_archives = !self.form.discard_archives,
                     KeyCode::Char('g') => self.form.command = !self.form.command,
                     KeyCode::Char('p') => self.form.channel = self.form.channel.next(),
                     KeyCode::Char('t') => self.form.theme = self.form.theme.next(),
@@ -1235,14 +1336,33 @@ impl App {
                 self.open(Modal::Filter);
                 return None;
             }
+            KeyCode::Char('F') => {
+                self.open(Modal::Criteria);
+                return None;
+            }
+            KeyCode::Char('*') => {
+                self.change_history(self.selected()?.to_owned(), None);
+                return None;
+            }
+            KeyCode::Char('S') if self.progress.is_none() => {
+                if self.downloads.busy() {
+                    self.report("Storage in use by downloads".into(), true);
+                    return None;
+                }
+                self.view.choice = 0;
+                self.open(Modal::Storage);
+                return Some(Job::Storage);
+            }
             KeyCode::Esc => {
+                let selected = self.selected().map(str::to_owned);
                 self.clear_filters();
+                self.restore_row(selected.as_deref());
                 return None;
             }
             KeyCode::Char('m') => {
+                let selected = self.selected().map(str::to_owned);
                 self.filter_mut().flavor = self.filter().flavor.next();
-                self.row = 0;
-                self.scroll = 0;
+                self.restore_row(selected.as_deref());
                 return None;
             }
             _ => {}
@@ -1317,23 +1437,32 @@ impl App {
             }
             KeyCode::Char('v') if installed => Some(Job::Verify(id)),
             KeyCode::Char('d') if installed => {
-                self.references = None;
-                self.open(Modal::Delete);
-                Some(Job::InspectRemoval {
-                    id,
-                    known: self.projects.rows.iter().map(|p| p.path.clone()).collect(),
-                    incomplete: self.projects.scanning()
-                        || self.projects.incomplete
-                        || self.projects.readonly,
-                    cancelled: Default::default(),
-                })
+                if self.downloads.busy() {
+                    self.report("Storage in use by downloads".into(), true);
+                    None
+                } else {
+                    self.inspect_removal(id)
+                }
             }
             _ => None,
         }
     }
     pub fn pending_confirmation(&self) -> bool {
         match self.modal {
-            Some(Modal::Delete) => self.references.is_none(),
+            Some(Modal::Storage) => {
+                self.progress.is_some()
+                    || self
+                        .view
+                        .inventory
+                        .parts
+                        .get(self.view.choice)
+                        .is_none_or(|p| p.protected)
+            }
+            Some(Modal::Clear) => self.progress.is_some() || self.downloads.busy(),
+            Some(Modal::Cleanup) => self.downloads.busy(),
+            Some(Modal::Delete) => {
+                self.references.is_none() || self.removal_parts().iter().any(|p| p.protected)
+            }
             Some(Modal::Download) => {
                 self.preview.is_none() || (!self.install_editor && !self.install_templates)
             }
@@ -1429,6 +1558,7 @@ pub async fn start(paths: Paths) -> Result<()> {
         app.poll_editors();
         app.poll_projects().await;
         app.poll_downloads().await;
+        app.poll_sizes().await;
         if !app.catalog_loading
             && let Some((_, handle)) = catalog.take()
         {
@@ -1578,6 +1708,10 @@ pub async fn start(paths: Paths) -> Result<()> {
             && k.kind != KeyEventKind::Release
             && app.modal.is_none()
         {
+            if k.code == KeyCode::Char('p') && k.modifiers.contains(event::KeyModifiers::CONTROL) {
+                app.open(Modal::Palette);
+                continue;
+            }
             if app.page == Page::Settings
                 && (matches!(k.code, KeyCode::Up | KeyCode::Down)
                     || (app.settings_traversal()
@@ -1585,7 +1719,7 @@ pub async fn start(paths: Paths) -> Result<()> {
             {
                 let mut fields = vec!["channel", "theme"];
                 fields.extend(settings::FIELDS);
-                fields.extend(["command", "j"]);
+                fields.extend(["command", "cleanup", "j"]);
                 if matches!(k.code, KeyCode::Tab | KeyCode::BackTab) && app.progress.is_none() {
                     fields.push("s");
                     if app.form.dirty(&app.paths) {

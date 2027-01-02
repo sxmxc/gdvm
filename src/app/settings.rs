@@ -14,6 +14,7 @@ pub const FIELDS: [&str; 4] = [
 ];
 
 pub struct Form {
+    pub discard_archives: bool,
     pub discovery: crate::core::projects::Preferences,
     original: [String; 4],
     pub error: Option<(usize, String)>,
@@ -39,6 +40,7 @@ impl Form {
             }
         });
         Self {
+            discard_archives: paths.settings.discard_archives,
             discovery: paths.settings.discovery.clone(),
             fields: original.each_ref().map(InputState::new),
             original,
@@ -54,7 +56,8 @@ impl Form {
         (0..3).any(|i| self.fields[i].value() != self.original[i])
     }
     pub fn dirty(&self, paths: &Paths) -> bool {
-        self.command != paths.settings.godot_command.is_some()
+        self.discard_archives != paths.settings.discard_archives
+            || self.command != paths.settings.godot_command.is_some()
             || self.discovery != paths.settings.discovery
             || self.channel != paths.settings.channel
             || self.theme != paths.settings.theme
@@ -85,6 +88,7 @@ impl Form {
         let token = self.fields[3].value().trim();
         paths.save_settings(
             Settings {
+                discard_archives: self.discard_archives,
                 discovery: self.discovery.clone(),
                 godot_command: None,
                 versions_dir: directory(0, paths.root.join("versions"))?,

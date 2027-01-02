@@ -103,7 +103,7 @@ fn help(page: Page) -> String {
             "j            Project discovery and directories",
             "↑ ↓          Move between settings",
             "p / t        Default channel / preview theme",
-            "g            Toggle the godot command",
+            "g / x        Toggle godot command / delete archives after install",
             "← →          Move caret while editing",
             "Tab / ⇧Tab   Next / previous field while editing",
             "Esc / Enter  Finish editing a field",
@@ -128,6 +128,8 @@ fn help(page: Page) -> String {
                 "↑ ↓          Select row    PgUp PgDn    Move by page",
                 "Home / End   First / last build",
                 "/   m   Esc  Search / change edition / reset filters",
+                "F / *        Filter and sort / toggle favorite",
+                "S            Review storage and clean up components",
                 "g / l / u    Set default / pin here / unpin here",
                 "t / v / P    Get or compare templates / verify / paths",
                 "k / f        Check or install pin / refresh current view",
@@ -135,6 +137,7 @@ fn help(page: Page) -> String {
             rows
         }
     };
+    lines.insert(0, "Ctrl+P       Search and run commands");
     lines.extend([
         "",
         "Tab / ⇧Tab   Switch views from the list or Default channel",
@@ -164,6 +167,54 @@ impl Dialog {
         let build = app.entry(id).and_then(|e| e.build.as_ref());
         let pin = app.paths.cwd.join(".godot-version");
         match self.kind {
+            Modal::Palette => (
+                "Command palette",
+                String::new(),
+                if app
+                    .commands()
+                    .get(app.view.choice)
+                    .is_some_and(|c| c.reason.is_none())
+                {
+                    "Run"
+                } else {
+                    ""
+                },
+            ),
+            Modal::Criteria => ("Filter and sort builds", String::new(), "Apply"),
+            Modal::Storage => (
+                "Storage · installed files and archives",
+                String::new(),
+                if app.pending_confirmation() {
+                    ""
+                } else {
+                    "Review removal"
+                },
+            ),
+            Modal::Cleanup => {
+                let part = &app.view.inventory.parts[app.view.choice];
+                let mut text = format!(
+                    "{} · {}\n{}\n\nReclaim {} ({} bytes)\n",
+                    part.id,
+                    part.kind.label(),
+                    part.path.display(),
+                    size(part.bytes.unwrap_or_default()),
+                    part.bytes.unwrap_or_default()
+                );
+                if part.kind == crate::core::storage::Kind::Templates {
+                    text.push_str("\nExporting will require reinstalling templates.\n");
+                } else {
+                    text.push_str("\nInstalled files stay in place.\n");
+                }
+                for p in &app.projects.rows {
+                    if p.engine(app.global.as_deref()) == Some(id) {
+                        text.push_str(&format!("\n{} · {}", p.meta.name, p.path.display()));
+                    }
+                }
+                if app.references_unknown() {
+                    text.push_str("\nSome project references are unknown.");
+                }
+                ("Delete component", text, "Delete component")
+            }
             Modal::Notes => ("Release notes", app.updates.notes.clone(), "Close"),
             Modal::Updates => (
                 "Available updates",
@@ -252,7 +303,7 @@ impl Dialog {
                         pins.push_str(&format!(
                             "\n{} · {} · {}",
                             p.meta.name,
-                            p.source(None),
+                            p.source(app.global.as_deref()),
                             app.paths.display_path(&p.path)
                         ))
                     }
@@ -264,24 +315,57 @@ impl Dialog {
                 {
                     pins.push_str("\nWarning: Some paths could not be checked.");
                 }
+                let mut options = String::new();
+                if build.is_some_and(|b| !b.custom) {
+                    for part in app.components() {
+                        let key = part.kind.key();
+                        let mark = if app.view.extras.contains(&key) {
+                            "x"
+                        } else {
+                            " "
+                        };
+                        options.push_str(&format!(
+                            "\n[{mark}] [{key}] Also delete {} · {}\n{}",
+                            part.kind.label(),
+                            size(part.bytes.unwrap_or_default()),
+                            part.path.display()
+                        ));
+                    }
+                    let bytes: u64 = app.removal_parts().iter().filter_map(|p| p.bytes).sum();
+                    options.push_str(&format!("\nReclaim {} ({bytes} bytes)", size(bytes)));
+                    if app.pending_confirmation() {
+                        options.push_str("\nProtected or unreadable files. Cleanup unavailable.");
+                    }
+                }
                 (
                     title,
-                    format!(
-                        "{id}\n{action}\n\nGlobal Default: {global}\n{pins}\nExport templates stay in place."
-                    ),
-                    title,
+                    format!("{id}\n{action}\n{options}\nGlobal Default: {global}\n{pins}"),
+                    if app.pending_confirmation() {
+                        ""
+                    } else {
+                        title
+                    },
                 )
             }
-            Modal::Clear => (
-                "Clear download cache",
-                format!(
-                    "Delete downloaded ZIP and TPZ archives from:\n{}\n\nReclaim {} ({} bytes).\nInstalled editors and export templates stay in place.",
-                    app.paths.downloads().display(),
-                    size(app.cache),
-                    app.cache
-                ),
-                "Clear cache",
-            ),
+            Modal::Clear => {
+                let title = "Clear download cache";
+                if app.pending_confirmation() {
+                    return (title, "Checking archives…".into(), "");
+                }
+                let archives = app.view.inventory.archives();
+                let bytes: u64 = archives.iter().filter_map(|p| p.bytes).sum();
+                let mut text = format!(
+                    "Reclaim {} ({bytes} bytes).\nInstalled editors, templates and unverified files stay in place.\n",
+                    size(bytes)
+                );
+                if archives.is_empty() {
+                    text.push_str("\nNo managed archives to clear.")
+                }
+                for p in archives {
+                    text.push_str(&format!("\n{}", p.path.display()));
+                }
+                (title, text, "Clear cache")
+            }
             Modal::Conflict => (
                 "Enable godot shim command",
                 format!(
@@ -558,6 +642,7 @@ impl Dialog {
     pub fn area(&self, area: Rect) -> Rect {
         let height = match self.kind {
             Modal::Help => 20,
+            Modal::Palette | Modal::Storage | Modal::Criteria | Modal::Delete => 22,
             Modal::Downloads | Modal::Download => 21,
             Modal::Quit => 11,
             Modal::Register => 15,
@@ -618,7 +703,10 @@ impl Component<App, Msg> for Dialog {
         };
         if matches!(
             self.kind,
-            Modal::Downloads
+            Modal::Palette
+                | Modal::Storage
+                | Modal::Criteria
+                | Modal::Downloads
                 | Modal::Updates
                 | Modal::Discovery
                 | Modal::ChoosePin
@@ -727,6 +815,7 @@ impl Component<App, Msg> for Dialog {
             self.kind,
             Modal::Clear
                 | Modal::Delete
+                | Modal::Cleanup
                 | Modal::Unpin
                 | Modal::Forget
                 | Modal::ProjectUnpin
@@ -746,6 +835,12 @@ impl Component<App, Msg> for Dialog {
         let Event::Key(key) = event else {
             return EventResult::Ignored;
         };
+        if let KeyCode::Char(c) = key.code
+            && ((self.kind == Modal::Delete && matches!(c, 't' | 'z' | 'p'))
+                || (self.kind == Modal::Criteria && matches!(c, ' ' | 'r')))
+        {
+            return EventResult::Emit(Msg::DialogAction(c));
+        }
         if self.kind == Modal::Notes && key.code == KeyCode::Char('b') {
             return EventResult::Emit(Msg::DialogAction('b'));
         }

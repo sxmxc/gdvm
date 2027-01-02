@@ -284,6 +284,114 @@ pub fn list(ctx: &mut Surface<'_>, kind: Modal, area: Rect) -> u16 {
     let mut selected = app.projects.choice;
     let mut max = 0;
     let (table, rows, empty) = match kind {
+        Modal::Palette => {
+            let [search, table, reason] =
+                Layout::vertical([Length(3), Min(1), Length(1)]).areas(area);
+            let input = Input::new()
+                .value(|a: &App| &a.inputs[0], |v| Msg::Edit(0, v))
+                .on_submit(|| Msg::Accept);
+            dialog::field(ctx, "Command", input, &app.inputs[0], None, search);
+            selected = app.view.choice;
+            let commands = app.commands();
+            if let Some(reason_text) = commands.get(selected).and_then(|c| c.reason) {
+                ctx.paint_widget(reason_text.fg(ui.controls.warning), reason);
+            }
+            (
+                table,
+                commands
+                    .iter()
+                    .map(|c| {
+                        format!(
+                            "{:<7} {}{}",
+                            c.shortcut(),
+                            c.name,
+                            if c.reason.is_some() {
+                                " · unavailable"
+                            } else {
+                                ""
+                            }
+                        )
+                    })
+                    .collect(),
+                "No matching commands",
+            )
+        }
+        Modal::Criteria => {
+            selected = app.view.choice;
+            let [table, hint] = Layout::vertical([Min(1), Length(2)]).areas(area);
+            let note = if app.references_unknown() {
+                "Project references incomplete · unknown builds excluded"
+            } else {
+                "No references includes only installed builds with no known users"
+            };
+            ctx.paint_widget(
+                Paragraph::new(format!(
+                    "{note}\nUpdates use cached catalogs · unknown dates and sizes sort last"
+                ))
+                .fg(ui.controls.muted_foreground),
+                hint,
+            );
+            (table, app.view.draft.rows(), "")
+        }
+        Modal::Storage => {
+            let [title, table, hint] = Layout::vertical([Length(2), Min(1), Length(2)]).areas(area);
+            let inv = &app.view.inventory;
+            selected = app.view.choice;
+            let total = inv.parts.iter().filter_map(|p| p.bytes).sum();
+            if app.progress.is_some() {
+                (table, vec![], "Measuring storage…")
+            } else {
+                ctx.paint_widget(
+                    Paragraph::new(format!(
+                        "Total {}{}\n  Build                   Component          Size",
+                        size(total),
+                        if inv.incomplete {
+                            " · partial results"
+                        } else {
+                            ""
+                        }
+                    ))
+                    .bold(),
+                    title,
+                );
+                if let Some(p) = inv.parts.get(selected) {
+                    let label = if p.protected {
+                        "Protected · shared, unmanaged or unreadable".into()
+                    } else {
+                        format!(
+                            "{} total for {} · Enter to review",
+                            inv.sizes.get(&p.id).map_or("Unknown".into(), |n| size(*n)),
+                            p.id
+                        )
+                    };
+                    ctx.paint_widget(
+                        Paragraph::new(format!(
+                            "{}\n{label}",
+                            middle(&p.path.display().to_string(), hint.width as usize)
+                        ))
+                        .fg(ui.controls.muted_foreground),
+                        hint,
+                    );
+                }
+                (
+                    table,
+                    inv.parts
+                        .iter()
+                        .map(|p| {
+                            format!(
+                                "{:<23} {:<14} {:>10}{}{}",
+                                middle(&p.id, 23),
+                                p.kind.label(),
+                                p.bytes.map_or("?".into(), size),
+                                if p.orphan { " · orphan" } else { "" },
+                                if p.protected { " · locked" } else { "" }
+                            )
+                        })
+                        .collect(),
+                    "No editors, templates or archives found.",
+                )
+            }
+        }
         Modal::Updates => {
             let [title, table, actions] =
                 Layout::vertical([Length(3), Min(1), Length(1)]).areas(area);
@@ -525,6 +633,9 @@ pub fn list(ctx: &mut Surface<'_>, kind: Modal, area: Rect) -> u16 {
 }
 pub fn navigate(kind: Modal, key: KeyCode, app: &App, max: u16) -> Option<Msg> {
     let (selected, len) = match kind {
+        Modal::Palette => (app.view.choice, app.commands().len()),
+        Modal::Storage => (app.view.choice, app.view.inventory.parts.len()),
+        Modal::Criteria => (app.view.choice, app.view.draft.rows().len()),
         Modal::Updates => (
             app.updates.choice,
             app.candidates(app.dialog_id.as_deref()?).len(),
@@ -546,7 +657,13 @@ pub fn navigate(kind: Modal, key: KeyCode, app: &App, max: u16) -> Option<Msg> {
             if len > 0
                 && matches!(
                     kind,
-                    Modal::Updates | Modal::ChoosePin | Modal::OpenWith | Modal::Dependencies
+                    Modal::Storage
+                        | Modal::Palette
+                        | Modal::Criteria
+                        | Modal::Updates
+                        | Modal::ChoosePin
+                        | Modal::OpenWith
+                        | Modal::Dependencies
                 ) =>
         {
             return Some(Msg::Accept);

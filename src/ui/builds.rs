@@ -78,11 +78,19 @@ fn row(app: &App, id: &str, width: u16, wide: bool, hovered: bool, selected: boo
     if active {
         status.insert(0, "★ ".fg(ui.controls.primary));
     }
-    let mut name = Cell::from(middle(version, width as usize));
+    let display = if app.view.history.favorites.contains(id) {
+        format!("♥ {version}")
+    } else {
+        version.to_owned()
+    };
+    let mut name = Cell::from(middle(&display, width as usize));
     if selected && ui.controls.background == Color::Reset {
         name = name.bg(ui.selection).fg(ui.selected_text());
     } else if active {
         name = name.fg(ui.controls.primary);
+    }
+    if let Some(value) = app.sort_value(id) {
+        status = vec![value.fg(ui.controls.primary)];
     }
     let mut cells = vec![
         name,
@@ -137,7 +145,18 @@ impl Component<App, Msg> for Builds {
         let mut titles = vec![
             "Version",
             "Edition",
-            if wide { "Status" } else { "Status / Tpl" },
+            match app.filter().criteria.sort {
+                crate::app::library::Sort::Launch => "Last launch",
+                crate::app::library::Sort::Installed => "Installed on",
+                crate::app::library::Sort::Size => "Disk usage",
+                _ => {
+                    if wide {
+                        "Status"
+                    } else {
+                        "Status / Tpl"
+                    }
+                }
+            },
         ];
         if wide {
             widths.push(Length(14));

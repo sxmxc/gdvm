@@ -66,6 +66,7 @@ impl ThemeChoice {
 #[derive(Default, Clone, Deserialize, Serialize)]
 #[serde(default)]
 pub struct Settings {
+    pub discard_archives: bool,
     pub discovery: super::projects::Preferences,
     pub godot_command: Option<super::command::Installation>,
     pub versions_dir: Option<PathBuf>,
@@ -281,12 +282,6 @@ impl Paths {
             .iter()
             .map(|p| Ok(p.metadata()?.len()))
             .sum()
-    }
-    pub fn clear_downloads(&self) -> Result<()> {
-        for path in self.archives()? {
-            fs::remove_file(path)?;
-        }
-        Ok(())
     }
     pub fn downloads(&self) -> PathBuf {
         self.cache().join("downloads")

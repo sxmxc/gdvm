@@ -426,7 +426,7 @@ fn modal_focus_and_confirmation_keys() -> Result<()> {
         if confirm == KeyCode::Enter {
             press(&mut app, KeyCode::Right);
         }
-        assert!(matches!(press(&mut app, confirm), Some(Job::Clear)));
+        assert!(matches!(press(&mut app, confirm), Some(Job::Clear(_))));
     }
     Ok(())
 }
@@ -893,6 +893,7 @@ async fn enter_preserves_managed_files_default_and_archives() -> Result<()> {
     fs::create_dir_all(binary.parent().unwrap())?;
     make_editor(&binary)?;
     Build {
+        installed_at: None,
         id: id.into(),
         binary: binary.clone(),
         custom: false,
@@ -909,8 +910,13 @@ async fn enter_preserves_managed_files_default_and_archives() -> Result<()> {
     paths.select(id, false)?;
     fs::write(paths.cwd.join(".godot-version"), "4.8")?;
     fs::create_dir_all(paths.downloads())?;
-    let zip = paths.downloads().join("Godot_v4.8.zip");
+    let name = github::filename(id, false)?;
+    let zip = paths.downloads().join(&name);
     fs::File::create(&zip)?.set_len(1 << 20)?;
+    fs::write(
+        paths.cache().join(format!("{id}-SHA512-SUMS.txt")),
+        format!("{}  {name}", crate::core::verifier::file(&zip)?),
+    )?;
     fs::write(paths.downloads().join("unrelated.zip"), "unused")?;
     let mut app = App::new(paths);
     let mut runtime = test_runtime();
@@ -1014,6 +1020,7 @@ fn managed(paths: &Paths, id: &str) -> Result<Build> {
     let binary = engine.join("editor");
     make_editor(&binary)?;
     let build = Build {
+        installed_at: None,
         id: id.into(),
         binary,
         templates: paths.folder(id),
@@ -2063,6 +2070,8 @@ async fn run_game_uses_project_root_and_only_records_successful_starts() -> Resu
     scan(&mut app).await;
     assert!(app.last_launch(&app.projects.rows[0]).ends_with("UTC"));
     assert_eq!(app.last_launch(&app.projects.rows[1]), "Unknown");
+    assert!(app.view.history.launches.contains_key(&build.id));
+    assert_eq!(app.view.history.launches.len(), 1);
     Ok(())
 }
 
@@ -2110,6 +2119,10 @@ fn updates_are_numeric_scoped_and_available_from_legacy_cache() -> Result<()> {
     );
     assert_eq!(app.candidates(beta), [(Prerelease, "4.5-beta10")]);
     assert!(app.candidates("4.3-stable").is_empty());
+    app.filter_mut().criteria.flags[2] = true;
+    assert!(app.ids().contains(&id) && app.ids().contains(&beta));
+    assert!(!app.ids().contains(&"4.3-stable"));
+    app.clear_filters();
     app.restore_row(Some(id));
     app.updates
         .catalogs
@@ -2180,5 +2193,304 @@ async fn update_keeps_pins_and_only_changes_default_after_success() -> Result<()
         assert!(paths.load(old).is_ok());
         assert_eq!(paths.load(new).is_ok(), case != "cancelled");
     }
+    Ok(())
+}
+
+async fn storage_fixture(paths: &Paths, id: &str) -> Result<()> {
+    for templates in [false, true] {
+        cached_fixture(paths, id, templates, true)?;
+        let (tx, _rx) = mpsc::channel(32);
+        crate::core::installer::install(
+            paths.clone(),
+            id.into(),
+            templates,
+            tx,
+            Default::default(),
+        )
+        .await?;
+    }
+    Ok(())
+}
+
+#[tokio::test]
+async fn cleanup_components_and_retained_templates() -> Result<()> {
+    use crate::core::storage::{Inventory, Kind, cleanup};
+    let (_tmp, paths) = fixture()?;
+    let id = "4.8-stable";
+    storage_fixture(&paths, id).await?;
+    paths.select(id, false)?;
+    let mut app = App::new(paths.clone());
+    let job = app.key(KeyCode::Char('d')).unwrap();
+    run_job(&mut app, job).await;
+    assert_eq!(app.components().count(), 3);
+    assert_eq!(app.removal_parts().len(), 1);
+    assert!(compact(&app).contains("Also delete"));
+    app.update(Msg::DialogAction('z'));
+    let bytes = app
+        .removal_parts()
+        .iter()
+        .filter_map(|p| p.bytes)
+        .sum::<u64>();
+    let job = app.update(Msg::Accept).unwrap();
+    run_job(&mut app, job).await;
+    assert!(
+        app.notice
+            .as_ref()
+            .unwrap()
+            .message
+            .contains(&bytes.to_string())
+    );
+    assert!(paths.folder(id).is_dir() && paths.global()?.is_none());
+    assert_eq!(paths.archives()?.len(), 1);
+    let inv = Inventory::scan(&paths)?;
+    let part = inv
+        .parts
+        .iter()
+        .find(|p| p.kind == Kind::Templates)
+        .unwrap();
+    assert!(part.orphan && !part.protected);
+    let job = app.key(KeyCode::Char('S')).unwrap();
+    run_job(&mut app, job).await;
+    assert!(compact(&app).contains("orphan"));
+    app.view.choice = inv
+        .parts
+        .iter()
+        .position(|p| p.kind == Kind::Templates)
+        .unwrap();
+    app.update(Msg::Accept);
+    assert!(app.modal == Some(Modal::Cleanup) && app.focus.contains_path(["dialog", "cancel"]));
+    let job = app.update(Msg::Accept).unwrap();
+    run_job(&mut app, job).await;
+    assert!(!paths.folder(id).exists());
+    let inv = Inventory::scan(&paths)?;
+    assert_eq!(inv.parts.len(), 1);
+    assert_eq!(cleanup(&paths, &inv.parts)?, inv.parts[0].bytes.unwrap());
+    assert!(paths.archives()?.is_empty());
+    Ok(())
+}
+
+#[tokio::test]
+async fn cleanup_refuses_shared_unmanaged_and_changed_files() -> Result<()> {
+    use crate::core::storage::{Inventory, Kind, cleanup};
+    use std::fs;
+    let (_tmp, paths) = fixture()?;
+    let id = "4.7-stable";
+    storage_fixture(&paths, id).await?;
+    let build = paths.load(id)?;
+    let tpl = build.templates.clone();
+    let extra = paths.folder("4.6-stable");
+    fs::create_dir_all(&extra)?;
+    fs::write(extra.join("keep"), "keep")?;
+    let fake = paths
+        .downloads()
+        .join(github::filename("4.6-stable", false)?);
+    fs::write(&fake, "keep")?;
+    let inv = Inventory::scan(&paths)?;
+    for p in inv.parts.iter().filter(|p| p.id != id) {
+        assert!(p.protected && cleanup(&paths, std::slice::from_ref(p)).is_err());
+    }
+    let part = inv.parts.into_iter().find(|p| p.path == tpl).unwrap();
+    assert_eq!(part.kind, Kind::Templates);
+    let exe = paths.cwd.join("other");
+    make_editor(&exe)?;
+    paths.register("shared", &exe, Some(&tpl))?;
+    let shared = Inventory::scan(&paths)?;
+    assert_eq!(shared.parts.iter().filter(|p| p.path == tpl).count(), 1);
+    assert!(cleanup(&paths, std::slice::from_ref(&part)).is_err());
+    paths.remove("shared")?;
+    let file = tpl.join("linux_debug.x86_64");
+    fs::write(&file, "other")?;
+    assert!(cleanup(&paths, std::slice::from_ref(&part)).is_err());
+    assert_eq!(fs::read_to_string(&file)?, "other");
+    fs::write(&file, "debug")?;
+    assert!(cleanup(&paths, &[part])? > 0);
+    assert!(paths.load(id)?.template_receipt.is_none());
+    assert!(build.binary.exists() && fake.exists() && extra.exists() && !tpl.exists());
+    Ok(())
+}
+
+#[tokio::test]
+async fn discard_only_verified_component_after_install() -> Result<()> {
+    let (_tmp, mut paths) = fixture()?;
+    let id = "4.8-stable";
+    cached_fixture(&paths, id, false, true)?;
+    cached_fixture(&paths, id, true, true)?;
+    let mut app = App::new(paths.clone());
+    app.update(Msg::Tab(Page::Settings));
+    app.key(KeyCode::Char('x'));
+    assert!(app.form.dirty(&paths));
+    app.form.save(&mut paths)?;
+    assert!(paths.settings.discard_archives);
+    app.paths = paths.clone();
+    app.update(Msg::Tab(Page::Available));
+    app.releases = vec![id.to_owned()];
+    let job = app.key(KeyCode::Enter).unwrap();
+    run_job(&mut app, job).await;
+    app.update(Msg::Accept);
+    drain_queue(&mut app).await;
+    assert!(paths.load(id)?.binary.exists());
+    assert_eq!(
+        paths.archives()?,
+        [paths.downloads().join(github::filename(id, true)?)]
+    );
+    Ok(())
+}
+
+#[tokio::test]
+async fn build_criteria_combine_and_preserve_selection() -> Result<()> {
+    use library::Sort;
+    let (_tmp, paths) = fixture()?;
+    let a = "4.9-stable";
+    let b = "4.10-stable";
+    managed(&paths, a)?;
+    storage_fixture(&paths, b).await?;
+    let exe = paths.cwd.join("local");
+    make_editor(&exe)?;
+    paths.register("mine", &exe, None)?;
+    let mut app = App::new(paths.clone());
+    scan(&mut app).await;
+    assert_eq!(app.selected(), Some(a));
+    app.key(KeyCode::Char('*'));
+    app.key(KeyCode::Char('F'));
+    app.update(Msg::Choice(7));
+    app.update(Msg::DialogAction(' '));
+    app.update(Msg::Accept);
+    assert_eq!(app.ids(), [b, a, "mine"]);
+    assert_eq!(app.selected(), Some(a));
+    app.filter_mut().criteria.flags[1] = true;
+    app.filter_mut().criteria.flags[4] = true;
+    assert_eq!(app.ids(), [a]);
+    app.update(Msg::Tab(Page::Available));
+    assert!(app.filter().criteria == Default::default());
+    app.releases = vec![a.into(), b.into(), "4.11-stable".into()];
+    app.filter_mut().criteria.flags[0] = true;
+    assert_eq!(app.ids(), [a, b]);
+    app.update(Msg::Tab(Page::Installed));
+    assert_eq!(app.ids(), [a]);
+    app.key(KeyCode::Esc);
+    app.filter_mut().criteria.flags[3] = true;
+    assert_eq!(app.ids(), ["mine"]);
+    app.key(KeyCode::Esc);
+    app.filter_mut().criteria.flags[5] = true;
+    app.local = Some(a.into());
+    assert_eq!(app.ids(), [b, "mine"]);
+    app.projects.incomplete = true;
+    assert!(app.ids().is_empty());
+    app.key(KeyCode::Esc);
+    app.filter_mut().criteria.sort = Sort::Installed;
+    assert_eq!(app.ids().last(), Some(&a));
+    app.change_history(b.into(), Some(123));
+    app.filter_mut().criteria.sort = Sort::Launch;
+    assert_eq!(app.ids()[0], b);
+    app.filter_mut().criteria.sort = Sort::Size;
+    app.set_inventory(crate::core::storage::Inventory::scan(&paths)?);
+    assert_eq!(app.ids()[0], b);
+    let app = App::new(paths);
+    assert!(app.view.history.favorites.contains(a));
+    assert_eq!(app.view.history.launches.get(b), Some(&123));
+    Ok(())
+}
+
+#[test]
+fn palette_keyboard_focus_and_confirmation() -> Result<()> {
+    let (_tmp, paths) = fixture()?;
+    managed(&paths, "4.8-stable")?;
+    let mut app = App::new(paths);
+    let mut runtime = test_runtime();
+    let mut press = |app: &mut App, code| {
+        render_test(app, &mut runtime, 80);
+        if let EventResult::Emit(msg) =
+            runtime.handle_event(CtEvent::Key(event::KeyEvent::from(code)), app)
+        {
+            return app.update(msg);
+        }
+        None
+    };
+    for page in [
+        Page::Installed,
+        Page::Available,
+        Page::Projects,
+        Page::Settings,
+    ] {
+        app.update(Msg::Tab(page));
+        let field = if page == Page::Settings {
+            settings::FIELDS[1]
+        } else {
+            "builds"
+        };
+        app.focus = FocusState::intent([field]);
+        app.open(Modal::Palette);
+        press(&mut app, KeyCode::Down);
+        assert_eq!(app.view.choice, 1);
+        press(&mut app, KeyCode::Up);
+        assert_eq!(app.view.choice, 0);
+        for c in "cache".chars() {
+            press(&mut app, KeyCode::Char(c));
+        }
+        assert_eq!(app.commands().len(), 1);
+        press(&mut app, KeyCode::Esc);
+        assert!(app.modal.is_none() && app.focus.contains_path([field]));
+    }
+    app.update(Msg::Tab(Page::Installed));
+    app.open(Modal::Palette);
+    app.progress = Some(Progress::Stage("busy"));
+    for c in "unregister".chars() {
+        press(&mut app, KeyCode::Char(c));
+    }
+    assert!(compact(&app).contains("Wait for the current operation"));
+    assert!(press(&mut app, KeyCode::Enter).is_none());
+    assert!(app.modal == Some(Modal::Palette));
+    app.progress = None;
+    assert!(matches!(
+        press(&mut app, KeyCode::Enter),
+        Some(Job::InspectRemoval { .. })
+    ));
+    assert!(app.modal == Some(Modal::Delete) && app.focus.contains_path(["dialog", "cancel"]));
+    Ok(())
+}
+
+#[tokio::test]
+async fn cache_preview_is_bound_to_verified_paths() -> Result<()> {
+    let (_tmp, paths) = fixture()?;
+    let id = "4.8-stable";
+    storage_fixture(&paths, id).await?;
+    let mut app = App::new(paths.clone());
+    let job = app.key(KeyCode::Char('c')).unwrap();
+    run_job(&mut app, job).await;
+    assert!(compact(&app).contains("export_templates.tpz"));
+    let job = app.update(Msg::Accept).unwrap();
+    cached_fixture(&paths, "4.9-stable", false, true)?;
+    run_job(&mut app, job).await;
+    assert_eq!(
+        paths.archives()?,
+        [paths
+            .downloads()
+            .join(github::filename("4.9-stable", false)?)]
+    );
+    assert!(paths.load(id)?.binary.exists() && paths.folder(id).exists());
+    Ok(())
+}
+
+#[cfg(unix)]
+#[tokio::test]
+async fn replaced_template_links_and_modified_editors_are_protected() -> Result<()> {
+    use crate::core::storage::{Inventory, Kind, cleanup};
+    use std::{fs, os::unix::fs::symlink};
+    let (_tmp, paths) = fixture()?;
+    let id = "4.8-stable";
+    storage_fixture(&paths, id).await?;
+    let parts = Inventory::scan(&paths)?.parts;
+    let tpl = parts.iter().find(|p| p.kind == Kind::Templates).unwrap();
+    let backup = paths.cwd.join("backup");
+    fs::rename(&tpl.path, &backup)?;
+    symlink(&backup, &tpl.path)?;
+    assert!(cleanup(&paths, std::slice::from_ref(tpl)).is_err());
+    assert!(backup.join("version.txt").is_file());
+    fs::remove_file(&tpl.path)?;
+    fs::rename(&backup, &tpl.path)?;
+    let binary = paths.load(id)?.binary;
+    fs::write(&binary, "edited")?;
+    assert!(cleanup(&paths, &parts).is_err());
+    assert!(tpl.path.exists() && binary.exists() && paths.archives()?.len() == 2);
     Ok(())
 }

@@ -424,6 +424,7 @@ fn publish(
             fs::set_permissions(&binary, fs::Permissions::from_mode(0o755))?;
         }
         let build = Build {
+            installed_at: Some(time::OffsetDateTime::now_utc().unix_timestamp()),
             binary: dir.join(binary.strip_prefix(stage.path())?),
             templates: paths.folder(&id),
             id: id.clone(),
@@ -523,7 +524,7 @@ mod tests {
         )?;
         fs::create_dir_all(paths.downloads())?;
         fs::write(paths.root.join("cache/4.4-stable-SHA512-SUMS.txt"), sums)?;
-        fs::write(paths.downloads().join(&filename), engine)?;
+        fs::write(paths.downloads().join(&filename), &engine)?;
         fs::write(paths.downloads().join(&template), tpl)?;
         let (tx, mut rx) = tokio::sync::mpsc::channel(64);
         for templates in [false, true] {
@@ -604,11 +605,16 @@ mod tests {
         install(paths.clone(), id.into(), true, tx, Cancel::default()).await?;
         assert_eq!(fs::read_to_string(backup.join("macos.zip"))?, "modified");
         verifier::verify(&paths, &paths.load(id)?, |_, _, _| {})?;
-        fs::write(paths.downloads().join(filename), "corrupted")?;
+        fs::write(paths.downloads().join(&filename), "corrupted")?;
         assert!(verifier::verify(&paths, &build, |_, _, _| {}).is_err());
         let keep = paths.downloads().join("unrelated.zip");
         fs::write(&keep, "keep")?;
-        paths.clear_downloads()?;
+        use crate::core::storage::{self, Inventory};
+        let archives = Inventory::scan(&paths)?.archives();
+        assert!(storage::cleanup(&paths, &archives).is_err());
+        assert_eq!(paths.archives()?.len(), 2);
+        fs::write(paths.downloads().join(&filename), engine)?;
+        storage::cleanup(&paths, &Inventory::scan(&paths)?.archives())?;
         assert!(keep.is_file() && paths.archives()?.is_empty());
         verifier::verify(&paths, &build, |_, _, _| {})?;
         fs::write(build.templates.join("version.txt"), "tampered")?;

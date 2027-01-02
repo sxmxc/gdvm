@@ -125,10 +125,15 @@ impl Item {
         (speed > 0).then(|| (speed, self.fraction().map(|(n, t)| (t - n).div_ceil(speed))))
     }
 }
+struct InstalledComponent {
+    entry: Entry,
+    cache: Option<u64>,
+    warning: Option<String>,
+}
 struct Worker {
     key: u64,
     rx: mpsc::Receiver<Progress>,
-    task: JoinHandle<Result<(Entry, Option<u64>)>>,
+    task: JoinHandle<Result<InstalledComponent>>,
 }
 struct DefaultRequest {
     waiting_for: Option<u64>,
@@ -349,7 +354,22 @@ impl Downloads {
                 if let Some(problem) = &entry.problem {
                     anyhow::bail!("{}", problem.detail)
                 }
-                Ok((entry, paths.cache_size().ok()))
+                let warning = if paths.settings.discard_archives {
+                    crate::core::storage::discard_archive(
+                        &paths,
+                        entry.build.as_ref().unwrap(),
+                        templates,
+                    )
+                    .err()
+                    .map(|e| format!("Archive retained · {e:#}"))
+                } else {
+                    None
+                };
+                Ok(InstalledComponent {
+                    entry,
+                    cache: paths.cache_size().ok(),
+                    warning,
+                })
             })
             .await?
         });
@@ -545,7 +565,11 @@ impl App {
             let tpl = item.templates;
             let label = format!("{} · {}", id, item.component());
             let (state, error) = match result {
-                Ok((entry, cache)) => {
+                Ok(InstalledComponent {
+                    entry,
+                    cache,
+                    warning,
+                }) => {
                     // A concurrent foreground registration or removal owns the rest of the library.
                     let selected = self.selected().map(str::to_owned);
                     let choice = self
@@ -572,7 +596,11 @@ impl App {
                         self.damaged_templates.remove(&id);
                         self.checks.remove(&id);
                     }
-                    self.report(format!("{label} installed"), false);
+                    if let Some(warning) = warning {
+                        self.report(format!("{label} installed · {warning}"), true);
+                    } else {
+                        self.report(format!("{label} installed"), false);
+                    }
                     (Installed, String::new())
                 }
                 Err(_) if item.cancel.stopped() => {
@@ -600,6 +628,7 @@ impl App {
                 }
             }
             self.library_revision += 1;
+            self.invalidate_sizes();
         }
         if !self.quitting
             && let Some(label) = self.downloads.start(self.paths.clone())

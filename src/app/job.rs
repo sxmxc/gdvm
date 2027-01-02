@@ -19,6 +19,7 @@ use tokio::sync::mpsc::Sender;
 #[derive(Clone)]
 pub(super) enum Job {
     Refresh,
+    Storage,
     Lookup(String),
     Releases(github::Channel, bool),
     Preview {
@@ -33,7 +34,7 @@ pub(super) enum Job {
         incomplete: bool,
     },
     Unpin,
-    Clear,
+    Clear(Vec<crate::core::storage::Part>),
     Launch(String),
     InspectProject(String),
     InspectRoot(String),
@@ -62,10 +63,11 @@ pub(super) enum Job {
         templates: Option<PathBuf>,
     },
     Verify(String),
-    Remove(String),
+    Remove(String, Vec<crate::core::storage::Part>),
 }
 
 pub(super) enum Outcome {
+    Storage(crate::core::storage::Inventory),
     Releases(github::Catalog),
     Preview(Box<Preview>),
     Project(Box<Project>),
@@ -75,6 +77,7 @@ pub(super) enum Outcome {
         global: Option<String>,
         references: PinReferences,
         affected: Vec<Project>,
+        inventory: crate::core::storage::Inventory,
     },
     Pin(github::PinState),
     Changed(Box<Library>),
@@ -88,6 +91,7 @@ pub(super) struct Library {
     pub local: Option<String>,
     pub state: github::PinState,
     pub cache: Result<u64>,
+    pub freed: Option<u64>,
 }
 impl Library {
     pub fn read(paths: &Paths) -> Result<Self> {
@@ -112,6 +116,7 @@ impl Library {
             local,
             state,
             cache: paths.cache_size(),
+            freed: None,
         })
     }
 }
@@ -190,12 +195,13 @@ impl Job {
     pub fn label(&self) -> String {
         match self {
             Self::Refresh => "Refresh installations".into(),
+            Self::Storage => "Measure storage".into(),
             Self::Lookup(id) => format!("Look up {id} on GitHub"),
             Self::Preview { id, .. } => format!("Check archive for {id}"),
             Self::InspectRemoval { .. } => "Check project pins".into(),
             Self::Unpin => "Unpin this folder".into(),
             Self::Releases(..) => "Fetch GitHub releases".into(),
-            Self::Clear => "Clear download cache".into(),
+            Self::Clear(_) => "Clear download cache".into(),
             Self::Launch(id) => format!("Launch {id}"),
             Self::InspectProject(_) => "Check project".into(),
             Self::InspectRoot(_) => "Check directory".into(),
@@ -216,16 +222,32 @@ impl Job {
             }
             Self::Register { id, .. } => format!("Register {id}"),
             Self::Verify(id) => format!("Verify SHA-512 for {id}"),
-            Self::Remove(id) => format!("Remove {id}"),
+            Self::Remove(id, _) => format!("Clean up {id}"),
         }
     }
     pub async fn run(self, paths: Paths, tx: Sender<Progress>) -> Result<Outcome> {
         let library_paths = paths.clone();
+        let mut freed = None;
 
         match self {
             Self::Refresh => (),
+            Self::Storage => {
+                return tokio::task::spawn_blocking(move || {
+                    Ok(Outcome::Storage(crate::core::storage::Inventory::scan(
+                        &paths,
+                    )?))
+                })
+                .await?;
+            }
             Self::Lookup(id) => return Ok(Outcome::Pin(github::lookup(&paths, &id).await?)),
-            Self::Clear => tokio::task::spawn_blocking(move || paths.clear_downloads()).await??,
+            Self::Clear(parts) => {
+                freed = Some(
+                    tokio::task::spawn_blocking(move || {
+                        crate::core::storage::cleanup(&paths, &parts)
+                    })
+                    .await??,
+                );
+            }
             Self::Launch(id) => {
                 return Ok(Outcome::Spawned(paths.launch(&id)?));
             }
@@ -247,11 +269,12 @@ impl Job {
                         }
                         let p = Project::inspect(&paths, &path);
                         references.incomplete |= p.error.is_some();
-                        if p.pin.as_ref().is_some_and(|(_, engine)| engine == &id) {
+                        if p.engine(global.as_deref()) == Some(&id) {
                             affected.push(p)
                         }
                     }
                     Ok(Outcome::Removal {
+                        inventory: crate::core::storage::Inventory::scan(&paths)?,
                         global,
                         references,
                         affected,
@@ -419,12 +442,30 @@ impl Job {
                 })
                 .await??;
             }
-            Self::Remove(id) => tokio::task::spawn_blocking(move || paths.remove(&id)).await??,
+            Self::Remove(id, parts) => {
+                freed = Some(
+                    tokio::task::spawn_blocking(move || {
+                        if parts.is_empty() {
+                            anyhow::ensure!(paths.load(&id)?.custom, "Registration changed");
+                            paths.remove(&id)?;
+                            Ok(0)
+                        } else {
+                            crate::core::storage::cleanup(&paths, &parts)
+                        }
+                    })
+                    .await??,
+                );
+            }
         }
         Ok(Outcome::Changed(
-            tokio::task::spawn_blocking(move || Library::read(&library_paths).map(Box::new))
-                .await?
-                .context("Could not refresh installations")?,
+            tokio::task::spawn_blocking(move || {
+                Library::read(&library_paths).map(|mut l| {
+                    l.freed = freed;
+                    Box::new(l)
+                })
+            })
+            .await?
+            .context("Could not refresh installations")?,
         ))
     }
 }

@@ -5,6 +5,7 @@ pub mod launch;
 pub mod library;
 pub mod paths;
 pub mod projects;
+pub mod storage;
 pub mod templates;
 pub mod verifier;
 pub mod version;
@@ -19,6 +20,8 @@ use std::{
 
 #[derive(Clone, Serialize, Deserialize)]
 pub struct Build {
+    #[serde(default)]
+    pub installed_at: Option<i64>,
     pub id: String,
     pub binary: PathBuf,
     pub templates: PathBuf,
@@ -75,6 +78,7 @@ impl Paths {
                 installed: sha512,
             });
         let build = Build {
+            installed_at: Some(time::OffsetDateTime::now_utc().unix_timestamp()),
             id: id.into(),
             engine: Receipt {
                 archive: None,
@@ -109,7 +113,7 @@ impl Paths {
             self.set_global(Some(build.id))
         }
     }
-    pub fn remove(&self, id: &str) -> Result<()> {
+    fn removable(&self, id: &str) -> Result<Build> {
         let build = self.manifest(id)?;
         let dir = self.versions().join(id);
         if !build.custom {
@@ -131,6 +135,12 @@ impl Paths {
                 dir.display()
             );
         }
+        Ok(build)
+    }
+    pub fn remove(&self, id: &str) -> Result<()> {
+        let build = self.removable(id)?;
+        let dir = self.versions().join(id);
+        storage::remember(self, &build)?;
         let clear = self
             .global()?
             .is_some_and(|raw| self.resolve_id(&raw) == id);

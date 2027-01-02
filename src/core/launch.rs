@@ -19,6 +19,7 @@ pub enum Mode {
 }
 
 pub struct Editor {
+    pub pending_build: Option<i64>,
     pub pending_launch: Option<(PathBuf, i64)>,
     pub id: String,
     binary: PathBuf,
@@ -116,6 +117,7 @@ impl Paths {
             .with_context(|| format!("Could not start {}", build.binary.display()))?;
         Ok(Editor {
             id: id.into(),
+            pending_build: Some(time::OffsetDateTime::now_utc().unix_timestamp()),
             pending_launch: project
                 .and_then(|p| p.canonicalize().ok())
                 .map(|path| (path, time::OffsetDateTime::now_utc().unix_timestamp())),
