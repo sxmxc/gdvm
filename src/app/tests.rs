@@ -1,6 +1,17 @@
 use super::*;
-use crate::core::github;
+use crate::core::{Build, github};
 use ratatui::backend::TestBackend;
+
+fn make_editor(path: &std::path::Path) -> Result<()> {
+    std::fs::write(path, "editor")?;
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        std::fs::set_permissions(path, std::fs::Permissions::from_mode(0o755))?;
+    }
+    Ok(())
+}
+
 #[test]
 fn navigate_and_filter() -> Result<()> {
     let tmp = tempfile::tempdir_in("target")?;
@@ -49,7 +60,7 @@ async fn custom_build_lifecycle() -> Result<()> {
     let dir = tmp.path().canonicalize()?;
     let binary = dir.join("editor");
     let templates = dir.join("exports");
-    fs::write(&binary, "editor")?;
+    make_editor(&binary)?;
     fs::create_dir(&templates)?;
     let mut app = App::new(Paths {
         settings: Default::default(),
@@ -92,7 +103,14 @@ async fn custom_build_lifecycle() -> Result<()> {
     assert!(app.notice.is_some());
     fs::remove_file(templates.join("new"))?;
     fs::write(&binary, "changed")?;
-    assert!(crate::core::verifier::verify(&app.paths, &app.builds[0], |_, _, _| {}).is_err());
+    assert!(
+        crate::core::verifier::verify(
+            &app.paths,
+            app.builds[0].build.as_ref().unwrap(),
+            |_, _, _| {}
+        )
+        .is_err()
+    );
     app.key(KeyCode::Char('d'));
     app.update(Msg::Close);
     assert!(app.paths.load("nightly").is_ok());
@@ -121,6 +139,7 @@ fn edition_and_text_filters_combine() -> Result<()> {
     app.finish(
         Job::Releases(Channel::Stable, false),
         Ok(Outcome::Releases(github::Catalog {
+            incomplete: false,
             ids: vec![
                 "4.4-stable".into(),
                 "4.4-stable-mono".into(),
@@ -275,7 +294,7 @@ fn launch_uses_selection_without_changing_preferences() -> Result<()> {
         cwd: root.join("project"),
     };
     let binary = root.join("editor");
-    std::fs::write(&binary, "editor")?;
+    make_editor(&binary)?;
     for id in ["alternate", "default", "pinned"] {
         paths.register(id, &binary, None)?;
     }
@@ -684,7 +703,7 @@ async fn inherited_pin_and_fallback_survive_removal_and_unpin() -> Result<()> {
     use std::fs;
     let (_tmp, mut paths) = fixture()?;
     let editor = paths.cwd.join("editor");
-    fs::write(&editor, "editor")?;
+    make_editor(&editor)?;
     paths.register("studio-nightly-mono", &editor, None)?;
     paths.register("4.8", &editor, None)?;
     paths.select("studio-nightly-mono", true)?;
@@ -769,6 +788,7 @@ fn failed_catalog_is_distinct_from_empty_and_filters_are_per_tab() -> Result<()>
     app.finish(
         retry,
         Ok(Outcome::Releases(github::Catalog {
+            incomplete: false,
             ids: vec!["4.8-stable".into(), "4.7-stable".into()],
             timestamp: SystemTime::now() - Duration::from_secs(7200),
             warning: Some("offline".into()),
@@ -785,6 +805,7 @@ fn failed_catalog_is_distinct_from_empty_and_filters_are_per_tab() -> Result<()>
     app.finish(
         Job::Releases(Channel::Stable, true),
         Ok(Outcome::Releases(github::Catalog {
+            incomplete: false,
             ids: vec![],
             timestamp: SystemTime::now(),
             warning: None,
@@ -815,10 +836,10 @@ async fn downloads_preview_space_and_busy_stages_replace_actions() -> Result<()>
     for templates in [false, true] {
         if templates {
             let binary = app.paths.cwd.join("editor");
-            std::fs::write(&binary, "editor")?;
+            make_editor(&binary)?;
             app.paths.register(id, &binary, None)?;
             app.refresh();
-            app.builds[0].custom = false;
+            app.builds[0].build.as_mut().unwrap().custom = false;
         }
         let preview = app
             .key(KeyCode::Char(if templates { 't' } else { 'i' }))
@@ -832,6 +853,9 @@ async fn downloads_preview_space_and_busy_stages_replace_actions() -> Result<()>
             "▶ [ Cancel ]",
         ] {
             assert!(screen.contains(text), "{text}\n{screen}");
+        }
+        if templates {
+            assert!(screen.contains("Adopt only an exact match"));
         }
         assert!(!app.paths.downloads().exists());
         let job = app.update(Msg::Accept).unwrap();
@@ -862,7 +886,7 @@ async fn enter_preserves_managed_files_default_and_archives() -> Result<()> {
     let dir = paths.versions().join(id);
     let binary = dir.join("engine/editor");
     fs::create_dir_all(binary.parent().unwrap())?;
-    fs::write(&binary, "editor")?;
+    make_editor(&binary)?;
     Build {
         id: id.into(),
         binary: binary.clone(),
@@ -873,6 +897,7 @@ async fn enter_preserves_managed_files_default_and_archives() -> Result<()> {
             installed: String::new(),
             sha512: String::new(),
         },
+        template_files: None,
         template_receipt: None,
     }
     .write(&dir)?;
@@ -973,5 +998,491 @@ fn clipped_input_marks_both_edges_and_full_paths_scroll() -> Result<()> {
         }
     }
     assert!(compact(&app).contains("/godot"));
+    Ok(())
+}
+
+fn managed(paths: &Paths, id: &str) -> Result<Build> {
+    use crate::core::{Receipt, verifier};
+    let dir = paths.versions().join(id);
+    let engine = dir.join("engine");
+    std::fs::create_dir_all(&engine)?;
+    let binary = engine.join("editor");
+    make_editor(&binary)?;
+    let build = Build {
+        id: id.into(),
+        binary,
+        templates: paths.folder(id),
+        custom: false,
+        engine: Receipt {
+            archive: Some(github::filename(id, false)?),
+            sha512: String::new(),
+            installed: verifier::tree(&engine)?,
+        },
+        template_files: None,
+        template_receipt: None,
+    };
+    build.write(&dir)?;
+    Ok(build)
+}
+
+#[tokio::test]
+async fn broken_manifest_is_local_and_recoverable() -> Result<()> {
+    use std::fs;
+    let (_tmp, paths) = fixture()?;
+    let id = "4.9-stable";
+    let build = managed(&paths, id)?;
+    let dir = paths.versions().join(id);
+    let manifest = dir.join("manifest.json");
+    let other = managed(&paths, "4.10-stable")?;
+    managed(&paths, "4.9-stable-mono")?;
+    paths.register("studio-stable", &other.binary, None)?;
+    paths.register("1.0-stable", &other.binary, None)?;
+    fs::create_dir(paths.versions().join("unrelated"))?;
+    fs::create_dir(paths.versions().join("partial"))?;
+    build.write(&paths.versions().join(".staging"))?;
+    paths.select(id, false)?;
+    paths.select(id, true)?;
+    let mut app = App::new(paths.clone());
+    assert_eq!(
+        app.ids(),
+        [
+            "4.9-stable",
+            "4.9-stable-mono",
+            "4.10-stable",
+            "1.0-stable",
+            "studio-stable"
+        ]
+    );
+    let unrelated = dir.join("keep");
+    fs::write(&unrelated, "mine")?;
+    for bad in [
+        "".into(),
+        "{".into(),
+        "{}".into(),
+        serde_json::to_string(&other)?,
+        serde_json::to_string(&Build {
+            binary: other.binary.clone(),
+            ..build.clone()
+        })?,
+        serde_json::to_string(&Build {
+            binary: dir.join("engine/../keep"),
+            ..build.clone()
+        })?,
+    ] {
+        fs::write(&manifest, bad)?;
+        let refresh = app.key(KeyCode::Char('f')).unwrap();
+        run_job(&mut app, refresh).await;
+        assert_eq!(app.ids().len(), 5);
+        assert!(app.broken_pin() && app.missing_pin());
+        assert_eq!(app.selected(), Some(id));
+        let screen = compact(&app);
+        assert!(
+            screen.contains("Bad manifest") && screen.contains("unavailable"),
+            "{screen}"
+        );
+        assert!(!screen.contains("[Enter] Launch"));
+        for key in ['o', 'i', 'g', 'l', 't', 'd', 'v'] {
+            assert!(app.key(KeyCode::Char(key)).is_none() && app.modal.is_none());
+        }
+        app.key(KeyCode::Char('P'));
+        assert!(compact(&app).contains("manifest.json"));
+        app.update(Msg::Close);
+        assert!(
+            app.activity
+                .iter()
+                .any(|line| line.contains("manifest.json"))
+        );
+        assert!(paths.launch(id).is_err() && paths.select(id, false).is_err());
+        assert!(paths.remove(id).is_err() && unrelated.is_file() && other.binary.is_file());
+        let mut reopened = App::new(paths.clone());
+        assert_eq!(reopened.selected(), Some("4.9-stable-mono"));
+        assert!(matches!(reopened.key(KeyCode::Enter), Some(Job::Launch(_))));
+    }
+    fs::remove_file(&manifest)?;
+    fs::create_dir(&manifest)?;
+    assert!(paths.list()?[0].problem.is_some());
+    fs::remove_dir(&manifest)?;
+    build.write(&dir)?;
+    run_job(&mut app, Job::Refresh).await;
+    assert!(!app.missing_pin() && app.entry(id).unwrap().problem.is_none());
+    assert!(paths.remove(id).is_err() && unrelated.is_file());
+    fs::remove_file(unrelated)?;
+    fs::remove_file(build.binary)?;
+    let app = App::new(paths.clone());
+    assert_eq!(
+        app.entry(id).unwrap().problem.as_ref().unwrap().label,
+        "Missing editor"
+    );
+    assert!(paths.select(id, false).is_err());
+    paths.remove(id)?;
+    assert!(paths.global()?.is_none() && other.binary.is_file());
+    assert_eq!(paths.local()?.as_deref(), Some(id));
+    Ok(())
+}
+
+#[test]
+fn custom_missing_editor_and_inaccessible_library() -> Result<()> {
+    let (_tmp, mut paths) = fixture()?;
+    let exe = paths.cwd.join("external");
+    make_editor(&exe)?;
+    paths.register("local", &exe, None)?;
+    std::fs::remove_file(&exe)?;
+    let mut app = App::new(paths.clone());
+    assert!(compact(&app).contains("Missing editor"));
+    assert!(app.key(KeyCode::Enter).is_none());
+    assert!(matches!(
+        app.key(KeyCode::Char('d')),
+        Some(Job::InspectRemoval { .. })
+    ));
+    paths.remove("local")?;
+    make_editor(&exe)?;
+    paths.settings.versions_dir = Some(exe);
+    assert!(paths.list().is_err());
+    let app = App::new(paths);
+    assert!(
+        app.notice
+            .unwrap()
+            .message
+            .contains("Could not refresh builds")
+    );
+    Ok(())
+}
+
+#[cfg(unix)]
+#[test]
+fn linked_and_unreadable_manifests_never_grant_ownership() -> Result<()> {
+    use std::{
+        fs,
+        os::unix::fs::{PermissionsExt, symlink},
+    };
+    let (_tmp, paths) = fixture()?;
+    let healthy = managed(&paths, "4.3-stable")?;
+    let bad = managed(&paths, "4.4-stable")?;
+    let dir = paths.versions().join(&bad.id);
+    let file = dir.join("manifest.json");
+    fs::set_permissions(&file, fs::Permissions::from_mode(0o000))?;
+    if fs::read(&file).is_err() {
+        assert_eq!(
+            paths.list()?[1].problem.as_ref().unwrap().label,
+            "Unavailable"
+        );
+        assert!(paths.remove(&bad.id).is_err());
+    }
+    fs::set_permissions(&file, fs::Permissions::from_mode(0o600))?;
+    let external = paths.cwd.join("external");
+    fs::rename(&dir, &external)?;
+    symlink(&external, &dir)?;
+    assert!(paths.remove(&bad.id).is_err());
+    fs::remove_file(&dir)?;
+    fs::create_dir(&dir)?;
+    symlink(external.join("manifest.json"), &file)?;
+    assert!(paths.list()?[1].problem.is_some());
+    assert!(paths.remove(&bad.id).is_err());
+    assert!(external.join("manifest.json").is_file() && healthy.binary.exists());
+    Ok(())
+}
+
+#[tokio::test]
+async fn pin_recovery_only_installs_a_confirmed_exact_match() -> Result<()> {
+    let (_tmp, mut paths) = fixture()?;
+    let pin = paths.cwd.join(".godot-version");
+    std::fs::write(&pin, "4.4.1")?;
+    paths.cwd = paths.cwd.join("child");
+    std::fs::create_dir(&paths.cwd)?;
+    let id = "4.4.1-stable";
+    let mut app = App::new(paths.clone());
+    assert!(!app.can_unpin() && app.missing_pin() && !app.missing_custom());
+    assert!(compact(&app).contains("[k] Check pinned release"));
+    app.channel = Channel::Beta;
+    app.releases = vec!["4.9-beta1".into()];
+    for error in ["offline", "timeout", "429 rate limit"] {
+        let job = app.key(KeyCode::Char('k')).unwrap();
+        assert!(matches!(&job,Job::Lookup(tag) if tag==id));
+        app.begin(&job);
+        assert!(compact(&app).contains("Checking pinned release"));
+        app.finish(job, Err(anyhow::anyhow!(error)));
+        assert!(compact(&app).contains("[k] Retry") && !app.missing_custom());
+        assert!(app.activity[0].contains(error));
+    }
+    for (state, label) in [
+        (PinState::Unavailable, "No platform/edition asset"),
+        (PinState::NotFound, "Tag not found"),
+    ] {
+        let job = app.key(KeyCode::Char('k')).unwrap();
+        app.finish(job, Ok(Outcome::Pin(state)));
+        assert!(compact(&app).contains(label));
+        app.key(KeyCode::Char('r'));
+        assert_eq!(app.inputs[0].value(), "4.4.1");
+        app.update(Msg::Close);
+    }
+    let job = app.key(KeyCode::Char('k')).unwrap();
+    app.finish(job, Ok(Outcome::Pin(PinState::Official)));
+    assert!(compact(&app).contains("[k] Install pin"));
+    let job = app.update(Msg::Action('k')).unwrap();
+    assert!(matches!(&job,Job::Preview{id:tag,templates:false} if tag==id));
+    assert!(app.pending_confirmation() && app.update(Msg::Accept).is_none());
+    crate::core::paths::save(&paths.cache().join(format!("{id}.json")),serde_json::json!({
+        "tag_name":id,"assets":[{"name":github::filename(id,false)?,"size":123,"browser_download_url":"https://example.invalid"}]
+    }).to_string())?;
+    run_job(&mut app, job).await;
+    assert!(compact(&app).contains("▶ [ Cancel ]"));
+    assert!(matches!(app.update(Msg::Accept),Some(Job::Engine(tag)) if tag==id));
+    assert_eq!(std::fs::read_to_string(pin)?, "4.4.1");
+    assert!(paths.global()?.is_none() && paths.list()?.is_empty());
+    Ok(())
+}
+
+#[test]
+fn partial_catalog_is_searchable_and_marked() -> Result<()> {
+    let (_tmp, paths) = fixture()?;
+    let mut app = App::new(paths);
+    let job = app.key(KeyCode::Tab).unwrap();
+    app.finish(
+        job,
+        Ok(Outcome::Releases(github::Catalog {
+            ids: vec!["4.9-stable".into(), "4.4-stable-mono".into()],
+            timestamp: SystemTime::now(),
+            incomplete: true,
+            warning: Some("page 3 · 429".into()),
+        })),
+    );
+    app.filter_mut().query = "4.4".into();
+    let screen = compact(&app);
+    assert!(screen.contains("Incomplete catalog") && screen.contains("4.4-stable"));
+    assert!(app.activity[0].contains("page 3"));
+    assert!(matches!(
+        app.key(KeyCode::Char('f')),
+        Some(Job::Releases(_, true))
+    ));
+    Ok(())
+}
+
+#[tokio::test]
+async fn template_state_verification_and_mouse_recovery() -> Result<()> {
+    use crate::core::{Receipt, verifier};
+    use event::{KeyModifiers, MouseButton, MouseEvent, MouseEventKind};
+    use std::fs;
+    let (_tmp, paths) = fixture()?;
+    let id = "4.4-stable-mono";
+    let mut build = managed(&paths, id)?;
+    let dir = &build.templates;
+    let status = || TemplateStatus::inspect(&build);
+    assert_eq!(status(), TemplateStatus::Missing);
+    fs::create_dir_all(dir)?;
+    assert_eq!(status(), TemplateStatus::Incomplete);
+    let version = dir.join("version.txt");
+    let unrelated = dir.join("notes");
+    fs::write(&unrelated, "keep")?;
+    assert_eq!(status(), TemplateStatus::Incomplete);
+    fs::remove_file(unrelated)?;
+    fs::write(&version, "4.4.stable.mono")?;
+    assert_eq!(status(), TemplateStatus::Incomplete);
+    let file = dir.join("windows_release_x86_64.exe");
+    fs::write(&file, "original")?;
+    assert_eq!(status(), TemplateStatus::Incomplete);
+    fs::write(dir.join("windows_debug_x86_64.exe"), "original")?;
+    fs::write(&version, "4.4.stable")?;
+    assert_eq!(status(), TemplateStatus::WrongVersion);
+    fs::write(&version, "4.4.stable.mono\n")?;
+    assert_eq!(status(), TemplateStatus::Unmanaged);
+    let mut app = App::new(paths.clone());
+    assert!(compact(&app).contains("Export templates: Unmanaged"));
+    assert!(matches!(
+        app.key(KeyCode::Char('t')),
+        Some(Job::Preview {
+            templates: true,
+            ..
+        })
+    ));
+    app.update(Msg::Close);
+    build.template_receipt = Some(Receipt {
+        archive: None,
+        installed: verifier::tree(dir)?,
+        sha512: String::new(),
+    });
+    build.write(&paths.versions().join(id))?;
+    app.refresh();
+    assert_eq!(app.templates(id), TemplateStatus::Installed);
+    // A same-length change requires explicit verification.
+    fs::write(&file, "modified")?;
+    assert_eq!(TemplateStatus::inspect(&build), TemplateStatus::Installed);
+    run_job(&mut app, Job::Verify(id.into())).await;
+    assert_eq!(app.templates(id), TemplateStatus::Damaged);
+    app.releases = vec![id.into()];
+    for page in [Page::Installed, Page::Available] {
+        app.update(Msg::Tab(page));
+        for theme in ThemeChoice::ALL {
+            app.paths.settings.theme = theme;
+            let screen = compact(&app);
+            assert!(
+                screen.contains("Export templates: Damaged") && screen.contains("SHA-512: Failed"),
+                "{screen}"
+            );
+        }
+        let mut runtime = test_runtime();
+        let lines = render_test(&app, &mut runtime, 120);
+        assert!(
+            lines
+                .iter()
+                .any(|l| l.contains("4.4-stable") && l.contains("Damaged"))
+        );
+        let row = lines
+            .iter()
+            .position(|l| l.contains("Compare templates"))
+            .unwrap() as u16;
+        let mut clicked = None;
+        for kind in [
+            MouseEventKind::Down(MouseButton::Left),
+            MouseEventKind::Up(MouseButton::Left),
+        ] {
+            let event = CtEvent::Mouse(MouseEvent {
+                kind,
+                column: 95,
+                row,
+                modifiers: KeyModifiers::NONE,
+            });
+            if let EventResult::Emit(msg) = runtime.handle_event(event, &app) {
+                clicked = app.update(msg);
+            }
+        }
+        assert!(matches!(
+            clicked,
+            Some(Job::Preview {
+                templates: true,
+                ..
+            })
+        ));
+        app.update(Msg::Close);
+    }
+    fs::write(&file, "original")?;
+    run_job(&mut app, Job::Verify(id.into())).await;
+    assert_eq!(app.templates(id), TemplateStatus::Installed);
+    fs::rename(dir, paths.cwd.join("saved"))?;
+    fs::write(dir, "not a directory")?;
+    assert_eq!(TemplateStatus::inspect(&build), TemplateStatus::Unavailable);
+    paths.register("studio", &build.binary, Some(&paths.cwd.join("saved")))?;
+    assert_eq!(
+        TemplateStatus::inspect(&paths.load("studio")?),
+        TemplateStatus::Custom
+    );
+    Ok(())
+}
+
+#[cfg(unix)]
+#[tokio::test]
+async fn independent_editor_lifecycles_report_errors_without_blocking() -> Result<()> {
+    use std::{fs, os::unix::fs::PermissionsExt};
+    let (_tmp, mut paths) = fixture()?;
+    paths.settings.github_token = Some("secret-fixture".into());
+    for (id, script) in [
+        ("fast", "exit 18"),
+        (
+            "verbose",
+            "head -c 3000000 /dev/zero; head -c 3000000 /dev/zero >&2; echo 'secret-fixture: missing library' >&2; exit 23",
+        ),
+        ("normal", "exit 0"),
+        ("slow", "while [ ! -f done ]; do sleep 0.05; done"),
+    ] {
+        let editor = paths.cwd.join(id);
+        make_editor(&editor)?;
+        fs::write(&editor, format!("#!/bin/sh\n{script}\n"))?;
+        paths.register(id, &editor, None)?;
+    }
+    let mut app = App::new(paths.clone());
+    for id in ["slow", "slow", "normal", "fast", "verbose"] {
+        run_job(&mut app, Job::Launch(id.into())).await;
+        assert!(app.notice.is_none() && app.progress.is_none());
+    }
+    assert_eq!(app.editors.len(), 5);
+    app.key(KeyCode::Char('?'));
+    assert!(compact(&app).contains("Keyboard shortcuts"));
+    app.update(Msg::Close);
+    let start = Instant::now();
+    while app.editors.len() > 2 && start.elapsed() < Duration::from_secs(5) {
+        app.poll_editors();
+        tokio::time::sleep(Duration::from_millis(10)).await;
+    }
+    fs::write(paths.cwd.join("done"), "")?;
+    assert_eq!(app.editors.len(), 2);
+    assert!(app.notice.as_ref().unwrap().error);
+    let history = app.activity.iter().cloned().collect::<Vec<_>>().join("\n");
+    for text in [
+        "fast failed during startup",
+        "18",
+        "verbose failed during startup",
+        "23",
+        "missing library",
+        "normal exited normally",
+        "[redacted]",
+        paths.cwd.to_str().unwrap(),
+    ] {
+        assert!(history.contains(text), "{text} · {history}");
+    }
+    assert!(!history.contains("secret-fixture") && history.len() < 4096);
+    while !app.editors.is_empty() && start.elapsed() < Duration::from_secs(6) {
+        app.poll_editors();
+        tokio::time::sleep(Duration::from_millis(10)).await;
+    }
+    assert!(app.editors.is_empty());
+    let binary = paths.cwd.join("normal");
+    fs::set_permissions(&binary, fs::Permissions::from_mode(0o600))?;
+    assert!(paths.select("normal", false).is_err());
+    run_job(&mut app, Job::Launch("normal".into())).await;
+    assert!(app.activity[0].contains("permission"));
+    fs::set_permissions(&binary, fs::Permissions::from_mode(0o755))?;
+    fs::write(&binary, "#!/nonexistent/gdvm-interpreter\n")?;
+    run_job(&mut app, Job::Launch("normal".into())).await;
+    assert!(app.activity[0].contains("Could not start"));
+    fs::remove_file(binary)?;
+    run_job(&mut app, Job::Launch("normal".into())).await;
+    assert!(app.activity[0].contains("Cannot start normal"));
+    Ok(())
+}
+
+#[test]
+fn pin_buttons_and_explicit_fallback_keep_the_original_preferences() -> Result<()> {
+    use event::{KeyModifiers, MouseButton, MouseEvent, MouseEventKind};
+    let (_tmp, paths) = fixture()?;
+    let editor = managed(&paths, "4.4-stable")?;
+    paths.select(&editor.id, false)?;
+    let missing = "4.2-rc10-mono";
+    let pin = paths.cwd.join(".godot-version");
+    std::fs::write(&pin, missing)?;
+    let mut app = App::new(paths.clone());
+    assert!(app.missing_pin() && !app.missing_custom());
+    assert!(compact(&app).contains("(fallback)"));
+    assert!(matches!(app.key(KeyCode::Enter),Some(Job::Launch(id)) if id==editor.id));
+    let mut runtime = test_runtime();
+    for (column, lookup) in [(7, true), (48, false)] {
+        let mut action = None;
+        for kind in [
+            MouseEventKind::Down(MouseButton::Left),
+            MouseEventKind::Up(MouseButton::Left),
+        ] {
+            render_test(&app, &mut runtime, 80);
+            let event = CtEvent::Mouse(MouseEvent {
+                kind,
+                column,
+                row: 2,
+                modifiers: KeyModifiers::NONE,
+            });
+            if let EventResult::Emit(msg) = runtime.handle_event(event, &app) {
+                action = app.update(msg);
+            }
+        }
+        if lookup {
+            assert!(matches!(action,Some(Job::Lookup(id)) if id==missing));
+        } else {
+            assert!(app.modal == Some(Modal::Register));
+            assert_eq!(app.inputs[0].value(), missing);
+        }
+    }
+    assert_eq!(paths.global()?.as_deref(), Some("4.4-stable"));
+    assert_eq!(paths.local()?.as_deref(), Some(missing));
+    app.update(Msg::Close);
+    std::fs::write(pin, "../invalid")?;
+    app.refresh();
+    assert_eq!(app.selected(), Some("4.4-stable"));
+    assert!(app.activity[0].contains("project pin"));
     Ok(())
 }

@@ -29,21 +29,41 @@ impl Builds {
     }
 }
 
-fn row(app: &App, id: &str, width: u16, hovered: bool, selected: bool) -> Row<'static> {
+fn row(app: &App, id: &str, width: u16, wide: bool, hovered: bool, selected: bool) -> Row<'static> {
     let ui = Theme::new(app.theme());
     let version = id.strip_suffix("-mono").unwrap_or(id);
     let mono = version != id;
     let active = app.local.as_deref() == Some(id);
     let label = if let Some(stage) = app.stage(id) {
         stage.fg(ui.controls.primary)
-    } else if let Some(build) = app.builds.iter().find(|b| b.id == id) {
-        (if build.custom { "Custom" } else { "Installed" }).fg(ui.success)
+    } else if let Some(entry) = app.entry(id) {
+        if let Some(problem) = &entry.problem {
+            problem.label.fg(ui.controls.destructive)
+        } else if entry.build.as_ref().is_some_and(|b| b.custom) {
+            "Custom".fg(ui.success)
+        } else if wide {
+            "Installed".fg(ui.success)
+        } else {
+            let status = app.templates(id);
+            let label = match status {
+                crate::core::templates::TemplateStatus::WrongVersion => "Mismatch",
+                crate::core::templates::TemplateStatus::Unavailable => "No access",
+                _ => status.label(),
+            };
+            format!("T {label}").fg(
+                if status == crate::core::templates::TemplateStatus::Installed {
+                    ui.success
+                } else {
+                    ui.controls.warning
+                },
+            )
+        }
     } else {
         "Available".fg(ui.controls.muted_foreground)
     };
     let mut status = vec![label];
     if active {
-        status.push(" ★".fg(ui.controls.primary));
+        status.insert(0, "★ ".fg(ui.controls.primary));
     }
     let mut name = Cell::from(middle(version, width as usize));
     if selected && ui.controls.background == Color::Reset {
@@ -51,7 +71,7 @@ fn row(app: &App, id: &str, width: u16, hovered: bool, selected: bool) -> Row<'s
     } else if active {
         name = name.fg(ui.controls.primary);
     }
-    let row = Row::new([
+    let mut cells = vec![
         name,
         Cell::from(if mono { ".NET" } else { "Standard" }).fg(if mono {
             ui.mono
@@ -59,8 +79,17 @@ fn row(app: &App, id: &str, width: u16, hovered: bool, selected: bool) -> Row<'s
             ui.controls.muted_foreground
         }),
         Cell::from(Line::from(status)),
-    ])
-    .height(1);
+    ];
+    if wide {
+        cells.push(Cell::from(
+            if app.entry(id).is_some_and(|e| e.problem.is_none()) {
+                app.templates(id).label()
+            } else {
+                "—"
+            },
+        ));
+    }
+    let row = Row::new(cells).height(1);
     if hovered { row.underlined() } else { row }
 }
 
@@ -86,18 +115,28 @@ impl Component<App, Msg> for Builds {
             .filter(|p| area.contains(*p))
             .and_then(|p| p.y.checked_sub(area.y + 1))
             .map(|r| self.offset + r as usize);
+        let wide = area.width >= 58;
         let status = 14;
-        let version_width = area.width.saturating_sub(status + 8 + 4);
-        let widths = [Min(6), Length(8), Length(status)];
-        let header = Row::new(["Version", "Edition", "Status"])
-            .fg(ui.controls.muted_foreground)
-            .bold();
+        let version_width = area
+            .width
+            .saturating_sub(status + 8 + 4 + if wide { 15 } else { 0 });
+        let mut widths = vec![Min(6), Length(8), Length(status)];
+        let mut titles = vec![
+            "Version",
+            "Edition",
+            if wide { "Status" } else { "Status / Tpl" },
+        ];
+        if wide {
+            widths.push(Length(14));
+            titles.push("Templates");
+        }
+        let header = Row::new(titles).fg(ui.controls.muted_foreground).bold();
         let rows = ids
             .iter()
             .enumerate()
             .skip(self.offset)
             .take(self.height)
-            .map(|(i, id)| row(app, id, version_width, hover == Some(i), app.row == i));
+            .map(|(i, id)| row(app, id, version_width, wide, hover == Some(i), app.row == i));
         let highlight = if ui.controls.background == Color::Reset {
             Style::new().bold()
         } else {

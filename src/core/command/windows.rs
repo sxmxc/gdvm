@@ -97,7 +97,8 @@ fn update(bin: &Path, remove: Option<&Changes>) -> Result<Changes> {
     if entries.is_empty() && remove.is_some_and(|c| c.created) {
         key.delete_value("Path")?;
     } else {
-        value.bytes = entries.join(";").to_reg_value().bytes;
+        let updated = entries.join(";");
+        value.bytes = updated.to_reg_value().bytes;
         key.set_raw_value("Path", &value)?;
     }
     // SAFETY: WM_SETTINGCHANGE expects a static, null-terminated UTF-16 string.

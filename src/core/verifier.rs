@@ -70,11 +70,9 @@ pub fn tree_with(path: &Path, digest: &mut impl FnMut(&Path) -> Result<String>) 
     }
     Ok(hex::encode(hash.finalize()))
 }
-fn check(
+fn check_archive(
     paths: &Paths,
     receipt: &Receipt,
-    path: &Path,
-    directory: bool,
     digest: &mut impl FnMut(&Path) -> Result<String>,
 ) -> Result<()> {
     if let Some(name) = &receipt.archive {
@@ -87,6 +85,14 @@ fn check(
             );
         }
     }
+    Ok(())
+}
+fn check(
+    receipt: &Receipt,
+    path: &Path,
+    directory: bool,
+    digest: &mut impl FnMut(&Path) -> Result<String>,
+) -> Result<()> {
     let actual = if directory {
         tree_with(path, digest)?
     } else {
@@ -99,18 +105,26 @@ fn check(
     );
     Ok(())
 }
+#[derive(Debug)]
+pub struct TemplateFailure;
+impl std::fmt::Display for TemplateFailure {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str("Template verification failed")
+    }
+}
+
 pub fn verify(
     paths: &Paths,
     build: &Build,
     mut progress: impl FnMut(&Path, u64, u64),
 ) -> Result<()> {
     let mut digest = |path: &Path| hash_file(path, &mut progress);
+    check_archive(paths, &build.engine, &mut digest)?;
     if build.custom {
-        check(paths, &build.engine, &build.binary, false, &mut digest)?
+        check(&build.engine, &build.binary, false, &mut digest)?
     } else {
         ensure!(build.binary.is_file(), "Missing engine binary");
         check(
-            paths,
             &build.engine,
             &paths.versions().join(&build.id).join("engine"),
             true,
@@ -118,9 +132,25 @@ pub fn verify(
         )?
     }
     if let Some(receipt) = &build.template_receipt {
-        check(paths, receipt, &build.templates, true, &mut digest)?
-    } else if build.templates.exists() {
-        anyhow::bail!("No verification record for existing templates")
+        check_archive(paths, receipt, &mut digest)?;
+        check(receipt, &build.templates, true, &mut digest).context(TemplateFailure)?;
+        if !build.custom {
+            let status = super::templates::TemplateStatus::inspect(build);
+            ensure!(
+                status == super::templates::TemplateStatus::Installed,
+                "Templates: {}. Press t to compare with the archive",
+                status.label()
+            );
+        }
+    } else if build.templates.try_exists()? {
+        anyhow::bail!(
+            "No verification record for existing templates. {}",
+            if build.custom {
+                "Register a local baseline"
+            } else {
+                "Press t to compare with the official archive"
+            }
+        )
     }
     Ok(())
 }

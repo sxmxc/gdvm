@@ -3,7 +3,6 @@ use anyhow::{Context, Result, bail, ensure};
 use reqwest::Client;
 use serde::{Deserialize, Serialize};
 use std::{
-    cmp::Reverse,
     fs,
     time::{Duration, SystemTime},
 };
@@ -34,17 +33,13 @@ impl Channel {
 }
 
 pub fn channel(id: &str) -> &'static str {
-    let tag = id.strip_suffix("-mono").unwrap_or(id);
-    match tag.rsplit_once('-').map(|(_, s)| s) {
-        Some("stable") => "STABLE",
-        Some(s) if s.starts_with("beta") => "BETA",
-        Some(s) if s.starts_with("rc") => "RC",
-        Some(s) if s.starts_with("dev") => "DEV",
-        _ => "CUSTOM",
+    if !id.contains('-') {
+        return "CUSTOM";
     }
+    super::version::Version::parse(id).map_or("CUSTOM", |v| v.channel())
 }
 pub fn preview(id: &str) -> bool {
-    matches!(channel(id), "RC" | "BETA" | "DEV")
+    matches!(channel(id), "RC" | "BETA" | "DEV" | "ALPHA")
 }
 
 const API: &str = "https://api.github.com/repos/godotengine/godot/releases";
@@ -72,153 +67,297 @@ impl Release {
     }
 }
 pub fn client() -> Result<Client> {
-    Ok(Client::builder()
+    let builder = Client::builder();
+    #[cfg(test)]
+    let builder = builder.no_proxy();
+    Ok(builder
         .user_agent(concat!("gdvm/", env!("CARGO_PKG_VERSION")))
         .connect_timeout(Duration::from_secs(15))
         .read_timeout(Duration::from_secs(90))
         .build()?)
 }
-struct Response<T> {
-    data: T,
-    timestamp: SystemTime,
-    warning: Option<String>,
+fn get(paths: &Paths, client: &Client, url: &str) -> reqwest::RequestBuilder {
+    let mut req = client.get(url);
+    if !url.starts_with("https://api.github.com/") {
+        return req;
+    }
+    if let Some(token) = std::env::var("GITHUB_TOKEN")
+        .ok()
+        .filter(|s| !s.trim().is_empty())
+        .or_else(|| paths.settings.github_token.clone())
+    {
+        req = req.bearer_auth(token)
+    }
+    req
 }
 
-async fn fetch<T: serde::de::DeserializeOwned>(
-    paths: &Paths,
-    url: &str,
-    key: &str,
-    force: bool,
-) -> Result<Response<T>> {
-    let path = paths.cache().join(format!("{key}.json"));
-    let cached = (|| {
-        let data = serde_json::from_slice(&fs::read(&path).ok()?).ok()?;
-        let timestamp = path.metadata().ok()?.modified().ok()?;
-        Some(Response {
-            data,
-            timestamp,
-            warning: None,
-        })
-    })();
-    if !force
-        && let Some(ref hit) = cached
-        && hit.timestamp.elapsed().is_ok_and(|d| d.as_secs() < 3600)
-    {
-        return Ok(cached.unwrap());
+fn cached<T: serde::de::DeserializeOwned>(path: &std::path::Path) -> Option<(T, SystemTime)> {
+    Some((
+        serde_json::from_slice(&fs::read(path).ok()?).ok()?,
+        path.metadata().ok()?.modified().ok()?,
+    ))
+}
+
+fn fresh(timestamp: SystemTime) -> bool {
+    timestamp.elapsed().is_ok_and(|age| age.as_secs() < 3600)
+}
+
+fn source(prerelease: bool) -> (&'static str, &'static str) {
+    if prerelease {
+        (BUILDS, "pre-releases.json")
+    } else {
+        (API, "releases.json")
     }
-    let request = async {
-        let mut req = client()?.get(url);
-        if let Some(token) = std::env::var("GITHUB_TOKEN")
-            .ok()
-            .filter(|s| !s.trim().is_empty())
-            .or_else(|| paths.settings.github_token.clone())
-        {
-            req = req.bearer_auth(token)
-        }
-        let bytes = req.send().await?.error_for_status()?.bytes().await?;
-        let data = serde_json::from_slice(&bytes)?;
-        save(&path, bytes)?;
-        Ok::<_, anyhow::Error>(Response {
-            data,
-            timestamp: SystemTime::now(),
-            warning: None,
-        })
-    };
-    request.await.or_else(|err| {
-        if let Some(mut hit) = cached {
-            hit.warning = Some(format!("{err:#}"));
-            Ok(hit)
-        } else {
-            Err(err)
-        }
+}
+
+async fn exact(
+    paths: &Paths,
+    api: &str,
+    tag: &str,
+    force: bool,
+    client: &Client,
+) -> Result<Release> {
+    super::paths::validate(tag)?;
+    let path = paths.cache().join(format!("{tag}.json"));
+    let hit = cached::<Release>(&path).filter(|(r, _)| r.tag_name == tag);
+    if !force && hit.as_ref().is_some_and(|(_, t)| fresh(*t)) {
+        return Ok(hit.unwrap().0);
+    }
+    // Catalog rows also contain release assets. Reuse complete, fresh
+    // metadata when previewing a download without an exact-tag cache.
+    if !force
+        && hit.is_none()
+        && let Some((row, timestamp)) = catalog_entry(paths, tag)
+        && fresh(timestamp)
+        && row.asset("SHA512-SUMS.txt").is_ok()
+        && row.assets.iter().all(|asset| asset.size.is_some())
+    {
+        return Ok(row);
+    }
+    let response: Result<Release> = async {
+        let release: Release = get(paths, client, &format!("{api}/tags/{tag}"))
+            .send()
+            .await?
+            .error_for_status()?
+            .json()
+            .await?;
+        ensure!(release.tag_name == tag, "Unexpected release tag");
+        save(&path, serde_json::to_vec(&release)?)?;
+        Ok(release)
+    }
+    .await;
+    if force || response.is_ok() {
+        return response;
+    }
+    if let Some((release, _)) = hit {
+        return Ok(release);
+    }
+    if let Some((release, _)) = catalog_entry(paths, tag) {
+        return Ok(release);
+    }
+    response
+}
+
+pub async fn release(paths: &Paths, tag: &str) -> Result<Release> {
+    exact(paths, source(preview(tag)).0, tag, false, &client()?).await
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum PinState {
+    Unknown,
+    Checking,
+    Official,
+    Catalog,
+    Custom,
+    NotFound,
+    Unavailable,
+    Failed,
+}
+
+fn availability(release: &Release, id: &str) -> Result<PinState> {
+    Ok(if release.asset(&filename(id, false)?).is_ok() {
+        PinState::Official
+    } else {
+        PinState::Unavailable
     })
 }
-pub async fn release(paths: &Paths, tag: &str) -> Result<Release> {
-    super::paths::validate(tag)?;
-    let api = if preview(tag) { BUILDS } else { API };
-    let r: Release = fetch(paths, &format!("{api}/tags/{tag}"), tag, false)
-        .await?
-        .data;
-    ensure!(r.tag_name == tag, "Unexpected release tag");
-    Ok(r)
+
+fn catalog_entry(paths: &Paths, tag: &str) -> Option<(Release, SystemTime)> {
+    let (pages, timestamp) = cached::<Pages>(&paths.cache().join(source(preview(tag)).1))?;
+    let release = pages.releases().into_iter().find(|r| r.tag_name == tag)?;
+    Some((release, timestamp))
 }
+
+pub fn cached_pin(paths: &Paths, id: &str) -> PinState {
+    if channel(id) == "CUSTOM" {
+        return PinState::Custom;
+    }
+    let tag = id.strip_suffix("-mono").unwrap_or(id);
+    let cache = paths.cache();
+    if let Some((release, _)) = cached::<Release>(&cache.join(format!("{tag}.json")))
+        && release.tag_name == tag
+    {
+        return availability(&release, id).unwrap_or(PinState::Unknown);
+    }
+    match catalog_entry(paths, tag).and_then(|(r, _)| availability(&r, id).ok()) {
+        Some(PinState::Official) => PinState::Catalog,
+        Some(state) => state,
+        None => PinState::Unknown,
+    }
+}
+
+pub async fn lookup(paths: &Paths, id: &str) -> Result<PinState> {
+    lookup_at(paths, id, source(preview(id)).0, &client()?).await
+}
+
+async fn lookup_at(paths: &Paths, id: &str, api: &str, client: &Client) -> Result<PinState> {
+    let tag = id.strip_suffix("-mono").unwrap_or(id);
+    match exact(paths, api, tag, true, client).await {
+        Ok(r) => availability(&r, id),
+        Err(e)
+            if e.downcast_ref::<reqwest::Error>().and_then(|e| e.status())
+                == Some(reqwest::StatusCode::NOT_FOUND) =>
+        {
+            Ok(PinState::NotFound)
+        }
+        Err(e) => Err(e),
+    }
+}
+
 pub struct Catalog {
     pub ids: Vec<String>,
     pub timestamp: SystemTime,
     pub warning: Option<String>,
+    pub incomplete: bool,
 }
 
-// Godot omits a zero patch and numbers its prereleases (rc10 follows rc9).
-fn version_key(id: &str) -> (u32, u32, u32, u8, u32) {
-    let tag = id.strip_suffix("-mono").unwrap_or(id);
-    let (version, stage) = tag.split_once('-').unwrap_or((tag, "stable"));
-    let mut parts = version.split('.').map(|n| n.parse().unwrap_or(0));
-    let rank = match stage.trim_end_matches(|c: char| c.is_ascii_digit()) {
-        "stable" => 4,
-        "rc" => 3,
-        "beta" => 2,
-        "alpha" => 1,
-        _ => 0,
-    };
-    let number = stage
-        .trim_start_matches(|c: char| c.is_ascii_alphabetic())
-        .parse()
-        .unwrap_or(0);
-    (
-        parts.next().unwrap_or(0),
-        parts.next().unwrap_or(0),
-        parts.next().unwrap_or(0),
-        rank,
-        number,
-    )
+#[derive(Serialize, Deserialize)]
+#[serde(untagged)]
+enum Pages {
+    Complete { releases: Vec<Release> },
+    Legacy(Vec<Release>),
+}
+impl Pages {
+    fn incomplete(&self) -> bool {
+        matches!(self, Self::Legacy(rows) if rows.len() >= 100)
+    }
+    fn releases(self) -> Vec<Release> {
+        match self {
+            Self::Legacy(rows) | Self::Complete { releases: rows } => rows,
+        }
+    }
 }
 
-// A release-like name is insufficient evidence that a custom pin can be
-// repaired via GitHub. Require the matching platform and edition as well.
-pub fn cached_official(paths: &Paths, id: &str) -> bool {
-    let key = match channel(id) {
-        "STABLE" => "releases.json",
-        "RC" | "BETA" => "pre-releases.json",
-        _ => return false,
-    };
-    let tag = id.strip_suffix("-mono").unwrap_or(id);
-    let Ok(name) = filename(id, false) else {
-        return false;
-    };
-    fs::read(paths.cache().join(key))
-        .ok()
-        .and_then(|data| serde_json::from_slice::<Vec<Release>>(&data).ok())
-        .is_some_and(|releases| {
-            releases
-                .iter()
-                .any(|r| r.tag_name == tag && r.asset(&name).is_ok())
-        })
+// Only take the page number from Link. Never send credentials to a URL
+// supplied by a response, including GitHub's alternate repository URLs.
+fn next_page(headers: &reqwest::header::HeaderMap) -> Result<Option<u32>> {
+    for value in headers.get_all(reqwest::header::LINK) {
+        for link in value.to_str()?.split(',') {
+            let mut parts = link.split(';');
+            let url = parts.next().unwrap().trim();
+            if parts.any(|p| matches!(p.trim(), "rel=\"next\"" | "rel=next")) {
+                let url = reqwest::Url::parse(url.trim_matches(['<', '>']))?;
+                let page = url
+                    .query_pairs()
+                    .find(|(key, _)| key == "page")
+                    .context("Missing next page number")?
+                    .1
+                    .parse()?;
+                return Ok(Some(page));
+            }
+        }
+    }
+    Ok(None)
 }
 
 pub async fn available(paths: &Paths, selected: Channel, force: bool) -> Result<Catalog> {
-    let (api, key) = if selected != Channel::Stable {
-        (BUILDS, "pre-releases")
-    } else {
-        (API, "releases")
-    };
-    let releases: Response<Vec<Release>> =
-        fetch(paths, &format!("{api}?per_page=100"), key, force).await?;
+    let (api, key) = source(selected != Channel::Stable);
+    catalog(paths, selected, force, api, key).await
+}
+
+async fn catalog(
+    paths: &Paths,
+    selected: Channel,
+    force: bool,
+    api: &str,
+    key: &str,
+) -> Result<Catalog> {
+    let path = paths.cache().join(key);
+    let hit = cached::<Pages>(&path);
+    if !force
+        && hit
+            .as_ref()
+            .is_some_and(|(pages, t)| fresh(*t) && !pages.incomplete())
+    {
+        let (pages, t) = hit.unwrap();
+        return filtered(selected, pages.releases(), t, None, false);
+    }
+    let client = client()?;
+    let mut rows = vec![];
+    let mut page = 1;
+    let request: Result<()> = async {
+        // Bound even a malicious sequence of increasing page numbers.
+        for _ in 0..100 {
+            let response = get(paths, &client, &format!("{api}?per_page=100&page={page}"))
+                .send()
+                .await?
+                .error_for_status()?;
+            let next = next_page(response.headers());
+            rows.extend(response.json::<Vec<Release>>().await?);
+            let Some(n) = next? else {
+                return Ok(());
+            };
+            ensure!(n > page, "Repeated GitHub page {n}");
+            page = n;
+        }
+        bail!("GitHub pagination limit exceeded")
+    }
+    .await;
+    if let Err(err) = request {
+        let err = err.context(format!("GitHub releases page {page}"));
+        let warning = Some(format!("{err:#}"));
+        if let Some((pages, t)) = hit {
+            let incomplete = pages.incomplete();
+            return filtered(selected, pages.releases(), t, warning, incomplete);
+        }
+        if rows.is_empty() {
+            return Err(err);
+        }
+        return filtered(selected, rows, SystemTime::now(), warning, true);
+    }
+    // Publish atomically only once the entire source has been retrieved.
+    let pages = Pages::Complete { releases: rows };
+    save(&path, serde_json::to_vec(&pages)?)?;
+    filtered(selected, pages.releases(), SystemTime::now(), None, false)
+}
+
+fn filtered(
+    selected: Channel,
+    releases: Vec<Release>,
+    timestamp: SystemTime,
+    warning: Option<String>,
+    incomplete: bool,
+) -> Result<Catalog> {
     let mut ids = Vec::new();
-    for r in releases.data {
-        if !channel(&r.tag_name).eq_ignore_ascii_case(selected.label()) {
+    for r in releases {
+        if r.tag_name.ends_with("-mono")
+            || !channel(&r.tag_name).eq_ignore_ascii_case(selected.label())
+        {
             continue;
         }
         for id in [r.tag_name.clone(), format!("{}-mono", r.tag_name)] {
-            if super::paths::validate(&id).is_ok() && r.asset(&filename(&id, false)?).is_ok() {
+            if r.asset(&filename(&id, false)?).is_ok() {
                 ids.push(id)
             }
         }
     }
-    ids.sort_by_key(|id| (Reverse(version_key(id)), id.ends_with("-mono")));
+    ids.sort_by(|a, b| super::version::compare(a, b, true));
+    ids.dedup();
     Ok(Catalog {
         ids,
-        timestamp: releases.timestamp,
-        warning: releases.warning,
+        timestamp,
+        warning,
+        incomplete,
     })
 }
 pub fn filename(id: &str, templates: bool) -> Result<String> {
@@ -267,7 +406,7 @@ fn semantic_release_order() {
         "4.6-stable",
         "4.10-stable",
     ];
-    ids.sort_by_key(|id| Reverse(version_key(id)));
+    ids.sort_by(|a, b| super::version::compare(a, b, true));
     assert_eq!(
         ids,
         [
@@ -282,3 +421,6 @@ fn semantic_release_order() {
         ]
     );
 }
+
+#[cfg(test)]
+mod tests;

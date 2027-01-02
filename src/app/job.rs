@@ -16,6 +16,8 @@ use tokio::sync::mpsc::Sender;
 
 #[derive(Clone)]
 pub(super) enum Job {
+    Refresh,
+    Lookup(String),
     Releases(github::Channel, bool),
     Preview {
         id: String,
@@ -50,7 +52,44 @@ pub(super) enum Outcome {
         global: Option<String>,
         references: PinReferences,
     },
-    Changed,
+    Pin(github::PinState),
+    Changed(Box<Library>),
+    Spawned(crate::core::launch::Editor),
+}
+
+pub(super) struct Library {
+    pub builds: Vec<crate::core::library::Entry>,
+    pub global: Option<String>,
+    pub pin: Result<Option<(PathBuf, String)>>,
+    pub local: Option<String>,
+    pub state: github::PinState,
+    pub cache: Result<u64>,
+}
+impl Library {
+    pub fn read(paths: &Paths) -> Result<Self> {
+        let builds = paths.list()?;
+        let global = paths.global()?.map(|id| paths.resolve_id(&id));
+        let pin = paths.project_pin();
+        let local = pin
+            .as_ref()
+            .ok()
+            .and_then(Option::as_ref)
+            .map(|(_, id)| paths.resolve_id(id));
+        let state = local
+            .as_deref()
+            .filter(|id| !builds.iter().any(|b| b.id == *id))
+            .map_or(github::PinState::Unknown, |id| {
+                github::cached_pin(paths, id)
+            });
+        Ok(Self {
+            builds,
+            global,
+            pin,
+            local,
+            state,
+            cache: paths.cache_size(),
+        })
+    }
 }
 
 pub struct Preview {
@@ -65,6 +104,8 @@ pub struct Preview {
 impl Job {
     pub fn label(&self) -> String {
         match self {
+            Self::Refresh => "Refresh installations".into(),
+            Self::Lookup(id) => format!("Look up {id} on GitHub"),
             Self::Preview { id, .. } => format!("Check archive for {id}"),
             Self::InspectRemoval { .. } => "Check project pins".into(),
             Self::Unpin => "Unpin this folder".into(),
@@ -81,13 +122,14 @@ impl Job {
         }
     }
     pub async fn run(self, paths: Paths, tx: Sender<Progress>) -> Result<Outcome> {
+        let library_paths = paths.clone();
         let templates = matches!(self, Self::Templates(_));
         match self {
+            Self::Refresh => (),
+            Self::Lookup(id) => return Ok(Outcome::Pin(github::lookup(&paths, &id).await?)),
             Self::Clear => tokio::task::spawn_blocking(move || paths.clear_downloads()).await??,
             Self::Launch(id) => {
-                let mut editor = paths.launch(&id)?;
-                // Reap the editor without tying its lifetime to the terminal UI.
-                std::thread::spawn(move || editor.wait());
+                return Ok(Outcome::Spawned(paths.launch(&id)?));
             }
             Self::InspectRemoval { id, cancelled } => {
                 return tokio::task::spawn_blocking(move || {
@@ -150,6 +192,10 @@ impl Job {
             }
             Self::Remove(id) => tokio::task::spawn_blocking(move || paths.remove(&id)).await??,
         }
-        Ok(Outcome::Changed)
+        Ok(Outcome::Changed(
+            tokio::task::spawn_blocking(move || Library::read(&library_paths).map(Box::new))
+                .await?
+                .context("Could not refresh installations")?,
+        ))
     }
 }

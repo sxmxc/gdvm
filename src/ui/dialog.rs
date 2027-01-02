@@ -112,7 +112,8 @@ fn help(page: Page) -> String {
                 "Home / End   First / last build",
                 "/   m   Esc  Search / change edition / reset filters",
                 "g / l / u    Set default / pin here / unpin here",
-                "t / v / P    Download templates / verify / full paths",
+                "t / v / P    Get or compare templates / verify / paths",
+                "k / f        Check or install pin / refresh current view",
             ]);
             rows
         }
@@ -138,7 +139,7 @@ impl Dialog {
 
     fn content(&self, app: &App) -> (&'static str, String, &'static str) {
         let id = app.selected().unwrap_or_default();
-        let build = app.builds.iter().find(|b| b.id == id);
+        let build = app.entry(id).and_then(|e| e.build.as_ref());
         let pin = app.paths.cwd.join(".godot-version");
         match self.kind {
             Modal::Help => ("Keyboard shortcuts", help(app.page), "Close"),
@@ -238,6 +239,22 @@ impl Dialog {
                 "Unpin",
             ),
             Modal::Paths => {
+                if let Some(problem) = app.entry(id).and_then(|e| e.problem.as_ref()) {
+                    return (
+                        "Full paths",
+                        format!(
+                            "{id}\n{}\n{}\n\nManifest\n{}\n\nRestore the files, then press f in Installed.",
+                            problem.label,
+                            problem.detail,
+                            app.paths
+                                .versions()
+                                .join(id)
+                                .join("manifest.json")
+                                .display()
+                        ),
+                        "Close",
+                    );
+                }
                 let engine = build
                     .map(|b| b.binary.clone())
                     .unwrap_or_else(|| app.paths.versions().join(id));
@@ -273,6 +290,14 @@ impl Dialog {
                         "",
                     );
                 };
+                let note = if p.templates {
+                    format!(
+                        "Templates: {}. Install if missing. Adopt only an exact match. Existing files stay unchanged.",
+                        app.templates(&p.id).label()
+                    )
+                } else {
+                    "Extracted files need additional space.".into()
+                };
                 let title = if p.templates {
                     "Download export templates"
                 } else {
@@ -281,7 +306,7 @@ impl Dialog {
                 (
                     title,
                     format!(
-                        "{}\nArchive size: {} ({} bytes)\n\nCache space available: {}\n{}\n\nDestination space available: {}\n{}\n\nExtracted files need additional space.",
+                        "{}\nArchive size: {} ({} bytes)\n\nCache space available: {}\n{}\n\nDestination space available: {}\n{}\n\n{note}",
                         p.id,
                         size(p.bytes),
                         p.bytes,

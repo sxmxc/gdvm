@@ -4,10 +4,11 @@ use job::{Job, Outcome};
 
 use crate::{
     core::{
-        Build,
-        github::Channel,
+        github::{Channel, PinState},
         installer::Progress,
+        library::Entry,
         paths::{Paths, PinReferences, ThemeChoice},
+        templates::TemplateStatus,
     },
     ui,
 };
@@ -128,7 +129,7 @@ pub struct Notice {
 
 pub struct App {
     pub paths: Paths,
-    pub builds: Vec<Build>,
+    pub builds: Vec<Entry>,
     pub releases: Vec<String>,
     pub page: Page,
     pub channel: Channel,
@@ -140,18 +141,20 @@ pub struct App {
     pub catalog_failed: bool,
     pub pin_dir: Option<PathBuf>,
     pub pin_raw: Option<String>,
-    cached_official: bool,
+    pub pin_state: PinState,
+    pub catalog_incomplete: bool,
     pub references: Option<PinReferences>,
     pub conflict: Option<PathBuf>,
     pub preview: Option<job::Preview>,
     pub dialog_error: Option<(usize, String)>,
     pub dialog_scroll: u16,
     active: Option<Job>,
+    editors: Vec<crate::core::launch::Editor>,
     pub quitting: bool,
     pub activity: VecDeque<String>,
     pub log_offset: Option<usize>,
     pub operation: String,
-    pub template_ids: HashSet<String>,
+    pub damaged_templates: HashSet<String>,
     pub global: Option<String>,
     pub local: Option<String>,
     pub cache: u64,
@@ -180,18 +183,20 @@ impl App {
             catalog_failed: false,
             pin_dir: None,
             pin_raw: None,
-            cached_official: false,
+            pin_state: PinState::Unknown,
+            catalog_incomplete: false,
             references: None,
             conflict: None,
             preview: None,
             dialog_error: None,
             dialog_scroll: 0,
             active: None,
+            editors: vec![],
             quitting: false,
             activity: VecDeque::new(),
             log_offset: None,
             operation: String::new(),
-            template_ids: Default::default(),
+            damaged_templates: Default::default(),
             global: None,
             local: None,
             cache: 0,
@@ -223,18 +228,84 @@ impl App {
     fn filter_mut(&mut self) -> &mut Filter {
         &mut self.filters[usize::from(self.page == Page::Available)]
     }
+    pub fn entry(&self, id: &str) -> Option<&Entry> {
+        self.builds.iter().find(|b| b.id == id)
+    }
+    pub fn templates(&self, id: &str) -> TemplateStatus {
+        let status = self
+            .entry(id)
+            .map_or(TemplateStatus::Missing, |e| e.templates);
+        if self.damaged_templates.contains(id)
+            && matches!(status, TemplateStatus::Installed | TemplateStatus::Custom)
+        {
+            TemplateStatus::Damaged
+        } else {
+            status
+        }
+    }
     pub fn missing_pin(&self) -> bool {
         self.local
             .as_ref()
-            .is_some_and(|id| !self.builds.iter().any(|b| &b.id == id))
+            .is_some_and(|id| self.entry(id).is_none_or(|e| e.problem.is_some()))
     }
     pub fn missing_custom(&self) -> bool {
-        self.missing_pin()
-            && !self.cached_official
-            && !self
-                .releases
-                .iter()
-                .any(|id| Some(id) == self.local.as_ref())
+        self.missing_pin() && matches!(self.pin_state, PinState::Custom | PinState::NotFound)
+    }
+    pub fn broken_pin(&self) -> bool {
+        self.local
+            .as_deref()
+            .and_then(|id| self.entry(id))
+            .is_some_and(|e| e.problem.is_some())
+    }
+    pub fn pin_hint(&self) -> &'static [(Option<char>, &'static str)] {
+        if self.broken_pin() {
+            return &[(
+                None,
+                "Pinned editor unavailable · Select its row and press P · [f] Refresh Installed",
+            )];
+        }
+        match self.pin_state {
+            PinState::Unknown => &[
+                (Some('k'), "[k] Check pinned release on GitHub"),
+                (Some('r'), "[r] Register custom"),
+            ],
+            PinState::Checking => &[(None, "Checking pinned release on GitHub…")],
+            PinState::Catalog => &[
+                (Some('k'), "[k] Install pin"),
+                (None, "Matching build in Available Releases cache"),
+            ],
+            PinState::Official => &[
+                (Some('k'), "[k] Install pin"),
+                (None, "Exact release available"),
+            ],
+            PinState::Custom => &[
+                (None, "Missing custom editor"),
+                (Some('r'), "[r] Register again"),
+            ],
+            PinState::NotFound => &[
+                (None, "Tag not found"),
+                (Some('r'), "[r] Register again"),
+                (Some('k'), "[k] Retry"),
+            ],
+            PinState::Unavailable => &[
+                (None, "No platform/edition asset"),
+                (Some('k'), "[k] Retry"),
+                (Some('r'), "[r] Register again if custom"),
+            ],
+            PinState::Failed => &[
+                (None, "Pin lookup failed"),
+                (Some('k'), "[k] Retry"),
+                (Some('a'), "[a] Activity"),
+                (Some('r'), "[r] Register custom"),
+            ],
+        }
+    }
+    pub fn pin_message(&self) -> String {
+        self.pin_hint()
+            .iter()
+            .map(|(_, label)| *label)
+            .collect::<Vec<_>>()
+            .join(" · ")
     }
     pub fn can_unpin(&self) -> bool {
         self.pin_dir.as_ref() == Some(&self.paths.cwd)
@@ -270,44 +341,53 @@ impl App {
         }
     }
     fn select_preferred(&mut self) {
-        let preferred = if self.missing_pin() {
-            self.global.as_ref()
-        } else {
-            self.local.as_ref().or(self.global.as_ref())
-        };
-        if let Some(row) = self
+        let preferred = [self.local.as_deref(), self.global.as_deref()]
+            .into_iter()
+            .flatten()
+            .find(|id| self.entry(id).is_some_and(|e| e.problem.is_none()));
+        self.row = self
             .ids()
             .iter()
-            .position(|&id| Some(id) == preferred.map(String::as_str))
-        {
-            self.row = row;
-        }
+            .position(|id| Some(*id) == preferred)
+            .or_else(|| {
+                self.ids()
+                    .iter()
+                    .position(|id| self.entry(id).is_some_and(|e| e.problem.is_none()))
+            })
+            .unwrap_or(0);
     }
     fn refresh(&mut self) {
-        if let Err(err) = self.reload() {
-            self.report(format!("Could not refresh builds · {err:#}"), true);
+        match job::Library::read(&self.paths) {
+            Ok(library) => self.apply_library(library),
+            Err(err) => self.report(format!("Could not refresh builds · {err:#}"), true),
         }
     }
-    fn reload(&mut self) -> Result<()> {
-        self.builds = self.paths.list()?;
-        self.template_ids = self
-            .builds
-            .iter()
-            .filter(|b| b.has_templates())
-            .map(|b| b.id.clone())
-            .collect();
-        self.global = self.paths.global()?.map(|id| self.paths.resolve_id(&id));
-        (self.pin_dir, self.pin_raw) = self.paths.project_pin()?.unzip();
-        self.local = self.pin_raw.as_ref().map(|id| self.paths.resolve_id(id));
-        self.cached_official = self.missing_pin()
-            && self
-                .local
-                .as_deref()
-                .is_some_and(|id| crate::core::github::cached_official(&self.paths, id));
-        self.cache = self.paths.cache_size()?;
+    fn apply_library(&mut self, library: job::Library) {
+        for entry in &library.builds {
+            if let Some(problem) = &entry.problem {
+                self.log(format!(
+                    "ERROR  {} · {} · {}",
+                    entry.id, problem.label, problem.detail
+                ));
+            }
+        }
+        self.builds = library.builds;
+        self.global = library.global;
+        (self.pin_dir, self.pin_raw) = library
+            .pin
+            .unwrap_or_else(|err| {
+                self.report(format!("Could not read project pin · {err:#}"), true);
+                None
+            })
+            .unzip();
+        self.pin_state = library.state;
+        self.local = library.local;
+        match library.cache {
+            Ok(size) => self.cache = size,
+            Err(err) => self.report(format!("Cannot measure cache · {err:#}"), true),
+        }
         self.row = self.row.min(self.ids().len().saturating_sub(1));
         self.scroll = self.scroll.min(self.row);
-        Ok(())
     }
     pub fn ids(&self) -> Vec<&str> {
         let mut ids: Vec<_> = if self.page == Page::Available {
@@ -333,7 +413,7 @@ impl App {
         self.inputs = Default::default();
         self.dialog_error = None;
         self.dialog_scroll = 0;
-        if modal == Modal::Register && self.missing_custom() {
+        if modal == Modal::Register && self.missing_pin() && !self.broken_pin() {
             self.inputs[0] = InputState::new(self.pin_raw.as_deref().unwrap_or_default());
         }
         if modal == Modal::Filter {
@@ -373,6 +453,9 @@ impl App {
         self.notice = None;
         self.active = Some(job.clone());
         self.operation = job.label();
+        if matches!(job, Job::Lookup(_)) {
+            self.pin_state = PinState::Checking;
+        }
         self.progress = Some(if matches!(job, Job::Releases(..)) {
             Progress::Releases
         } else {
@@ -386,16 +469,27 @@ impl App {
         if matches!(job, Job::Releases(channel,_) if channel != self.channel) {
             return;
         }
-        if let Job::Verify(id) = &job {
-            self.checks.insert(
-                id.clone(),
-                if result.is_ok() { "Verified" } else { "Failed" }.into(),
-            );
+        if let Job::Verify(id) | Job::Templates(id) = &job {
+            if result
+                .as_ref()
+                .is_err_and(|e| e.is::<crate::core::verifier::TemplateFailure>())
+            {
+                self.damaged_templates.insert(id.clone());
+            } else if result.is_ok() {
+                self.damaged_templates.remove(id);
+            }
+            if matches!(job, Job::Verify(_)) {
+                self.checks.insert(
+                    id.clone(),
+                    if result.is_ok() { "Verified" } else { "Failed" }.into(),
+                );
+            }
         }
         match result {
             Err(e) => {
                 match job {
                     Job::Releases(..) => self.catalog_failed = true,
+                    Job::Lookup(_) => self.pin_state = PinState::Failed,
                     Job::Register { .. } => {
                         use crate::core::RegistrationField;
                         let i = match e.downcast_ref::<RegistrationField>() {
@@ -418,7 +512,17 @@ impl App {
                 }
             }
             Ok(outcome) => {
-                let message = match outcome {
+                let library = match outcome {
+                    Outcome::Spawned(editor) => {
+                        self.log(format!("·  Created process for {}", editor.id));
+                        self.editors.push(editor);
+                        return;
+                    }
+                    Outcome::Pin(state) => {
+                        self.pin_state = state;
+                        self.log(format!("·  {}", self.pin_message()));
+                        return;
+                    }
                     Outcome::Removal { global, references } => {
                         if self.modal == Some(Modal::Delete) {
                             self.global = global;
@@ -434,32 +538,38 @@ impl App {
                     }
                     Outcome::Releases(catalog) => {
                         self.catalog_failed = catalog.warning.is_some();
+                        self.catalog_incomplete = catalog.incomplete;
                         if let Some(error) = catalog.warning {
                             self.log(format!("ERROR  Refresh releases · {error}"));
                         }
                         self.catalog_time = Some(catalog.timestamp);
-                        if let Some(id) = &self.local
-                            && crate::core::github::channel(id)
-                                .eq_ignore_ascii_case(self.channel.label())
+                        if self
+                            .local
+                            .as_ref()
+                            .is_some_and(|id| catalog.ids.contains(id))
                         {
-                            self.cached_official = catalog.ids.contains(id);
+                            self.pin_state = PinState::Catalog;
                         }
                         self.releases = catalog.ids;
                         self.row = self.row.min(self.ids().len().saturating_sub(1));
                         return;
                     }
-                    Outcome::Changed => match &job {
-                        Job::Select { id, local: true } => format!("Pinned {id} to this folder."),
-                        Job::Unpin => "Removed this folder’s pin.".into(),
-                        Job::Launch(id) => format!("Started {id}"),
-                        _ => format!("{} complete", job.label()),
-                    },
+                    Outcome::Changed(library) => library,
                 };
+                let message = match &job {
+                    Job::Select { id, local: true } => format!("Pinned {id} to this folder."),
+                    Job::Unpin => "Removed this folder’s pin.".into(),
+                    _ => format!("{} complete", job.label()),
+                };
+                if matches!(job, Job::Refresh) {
+                    self.checks.clear();
+                }
                 if let Job::Remove(id) | Job::Templates(id) = &job {
                     self.checks.remove(id);
+                    self.damaged_templates.remove(id);
                 }
                 self.report(message, false);
-                self.refresh();
+                self.apply_library(*library);
                 if let Job::Register { id, .. } = job {
                     self.close();
                     self.focus = FocusState::intent(["builds"]);
@@ -467,6 +577,37 @@ impl App {
                     self.clear_filters();
                     self.row = self.builds.iter().position(|b| b.id == id).unwrap_or(0);
                     self.scroll = self.row;
+                }
+            }
+        }
+    }
+    fn poll_editors(&mut self) {
+        use crate::core::launch::Event;
+        for i in (0..self.editors.len()).rev() {
+            match self.editors[i].poll() {
+                None => (),
+                Some(Event::Running) => {
+                    self.report(format!("{} is running", self.editors[i].id), false)
+                }
+                Some(Event::Exit(result)) => {
+                    self.editors.swap_remove(i);
+                    match result {
+                        Ok(message) => self.log(format!("OK  {message}")),
+                        Err(e) => {
+                            let mut message = format!("{e:#}");
+                            for token in [
+                                self.paths.settings.github_token.clone(),
+                                std::env::var("GITHUB_TOKEN").ok(),
+                            ]
+                            .into_iter()
+                            .flatten()
+                            .filter(|s| !s.is_empty())
+                            {
+                                message = message.replace(&token, "[redacted]");
+                            }
+                            self.report(format!("{message} · [a] Activity"), true);
+                        }
+                    }
                 }
             }
         }
@@ -570,7 +711,7 @@ impl App {
                 self.close();
                 match modal {
                     Modal::Help | Modal::Paths => (),
-                    Modal::Conflict => self.save_settings(),
+                    Modal::Conflict => return self.save_settings(),
                     Modal::Clear => return Some(Job::Clear),
                     Modal::Delete => return Some(Job::Remove(self.selected()?.into())),
                     Modal::Pin => {
@@ -607,11 +748,12 @@ impl App {
         self.releases.clear();
         self.catalog_time = None;
         self.catalog_failed = false;
+        self.catalog_incomplete = false;
     }
     fn needs_catalog(&self) -> bool {
         self.releases.is_empty() && self.catalog_time.is_none() && !self.catalog_failed
     }
-    fn save_settings(&mut self) {
+    fn save_settings(&mut self) -> Option<Job> {
         let changed = self.form.command != self.paths.settings.godot_command.is_some();
         match self.form.save(&mut self.paths) {
             Ok(()) => {
@@ -628,7 +770,9 @@ impl App {
                     },
                     false,
                 );
-                self.refresh();
+                self.damaged_templates.clear();
+                self.builds.clear();
+                return Some(Job::Refresh);
             }
             Err(e) => {
                 if let Some(field) = e.downcast_ref::<crate::core::paths::DirectoryField>() {
@@ -642,6 +786,7 @@ impl App {
                 }
             }
         }
+        None
     }
     fn key(&mut self, key: KeyCode) -> Option<Job> {
         match key {
@@ -679,7 +824,7 @@ impl App {
                             self.conflict = Some(path);
                             self.open(Modal::Conflict);
                         } else {
-                            self.save_settings();
+                            return self.save_settings();
                         }
                     }
                     KeyCode::Char('d') => {
@@ -730,6 +875,17 @@ impl App {
         if key == KeyCode::Char('f') && self.page == Page::Available {
             return Some(Job::Releases(self.channel, true));
         }
+        if key == KeyCode::Char('f') {
+            return Some(Job::Refresh);
+        }
+        if key == KeyCode::Char('k') && self.missing_pin() && !self.broken_pin() {
+            let id = self.local.clone()?;
+            return match self.pin_state {
+                PinState::Catalog | PinState::Official => self.preview_download(id, false),
+                PinState::Custom | PinState::Checking => None,
+                _ => Some(Job::Lookup(id)),
+            };
+        }
         if key == KeyCode::Char('u') && self.can_unpin() {
             self.open(Modal::Unpin);
             return None;
@@ -739,14 +895,24 @@ impl App {
             return None;
         }
         let id = self.selected()?.to_owned();
-        let build = self.builds.iter().find(|b| b.id == id);
+        let entry = self.entry(&id);
+        let build = entry.and_then(|e| e.build.as_ref());
+        if let Some(problem) = entry.and_then(|e| e.problem.as_ref())
+            && !(key == KeyCode::Char('d') && build.is_some())
+        {
+            if matches!(
+                key,
+                KeyCode::Enter | KeyCode::Char('i' | 'o' | 'g' | 'l' | 'v' | 't' | 'd')
+            ) {
+                self.report(format!("{id} · {} · [P] Full paths", problem.label), true);
+            }
+            return None;
+        }
         let installed = build.is_some();
         match key {
             KeyCode::Enter | KeyCode::Char('o') if installed => Some(Job::Launch(id)),
             KeyCode::Char('i') | KeyCode::Enter if !installed => self.preview_download(id, false),
-            KeyCode::Char('t')
-                if build.is_some_and(|b| !b.custom && !self.template_ids.contains(&id)) =>
-            {
+            KeyCode::Char('t') if build.is_some_and(|b| !b.custom) => {
                 self.preview_download(id, true)
             }
             KeyCode::Char('g') if installed => Some(Job::Select { id, local: false }),
@@ -843,6 +1009,7 @@ pub async fn start(paths: Paths) -> Result<()> {
     tick.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
     loop {
         tick.tick().await;
+        app.poll_editors();
         while let Ok(p) = rx.try_recv() {
             if let Progress::Stage(stage) = p {
                 app.log(format!("·  {stage}"));

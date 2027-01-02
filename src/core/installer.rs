@@ -1,6 +1,7 @@
 use super::{
     Build, Receipt, github,
     paths::{Paths, normalize, validate},
+    templates::TemplateStatus,
     verifier,
 };
 use anyhow::{Context, Result, ensure};
@@ -114,11 +115,17 @@ fn extract(archive: &Path, dir: &Path) -> Result<()> {
     Ok(())
 }
 // Hash each template while inflating it. Do not read the entire extracted tree again.
-fn extract_templates(archive: &Path, stage: &Path, tx: &Sender<Progress>) -> Result<String> {
+fn extract_templates(
+    archive: &Path,
+    stage: &Path,
+    tx: &Sender<Progress>,
+    build: &mut Build,
+) -> Result<String> {
     let mut zip = zip::ZipArchive::new(fs::File::open(archive)?)?;
     let total = zip.decompressed_size().unwrap_or_default() as u64;
     let mut done = 0;
     let mut hashes = HashMap::new();
+    let mut sizes = std::collections::BTreeMap::new();
     let mut buffer = vec![0; 256 * 1024];
     for i in 0..zip.len() {
         let mut entry = zip.by_index(i)?;
@@ -156,12 +163,22 @@ fn extract_templates(archive: &Path, stage: &Path, tx: &Sender<Progress>) -> Res
             use std::os::unix::fs::PermissionsExt;
             file.set_permissions(fs::Permissions::from_mode(mode & 0o777))?;
         }
+        sizes.insert(
+            dest.strip_prefix(stage.join("templates"))?
+                .to_string_lossy()
+                .into_owned(),
+            entry.size(),
+        );
         hashes.insert(dest, hex::encode(digest.finalize()));
     }
     let root = stage.join("templates");
+    build.template_files = Some(sizes);
     ensure!(
-        root.join("version.txt").is_file(),
-        "Invalid template archive"
+        matches!(
+            TemplateStatus::probe(build, &root)?,
+            TemplateStatus::Installed | TemplateStatus::Unmanaged
+        ),
+        "Incomplete or wrong-version template archive"
     );
     verifier::tree_with(&root, &mut |path| {
         hashes.remove(path).context("Unexpected extracted file")
@@ -210,8 +227,8 @@ pub async fn install(
             "Register custom templates with the custom build"
         );
         ensure!(
-            build.template_receipt.is_none() || !build.templates.try_exists()?,
-            "Templates already present. Press v to verify them."
+            !build.templates.is_symlink(),
+            "Cannot install into a linked template directory"
         );
         existing = Some(build);
     } else {
@@ -244,14 +261,19 @@ pub async fn install(
         let dir = paths.versions().join(&id);
         if let Some(mut build) = existing {
             let source = stage.path().join("templates");
-            let expected = receipt(extract_templates(&archive, stage.path(), &tx)?);
+            let expected = receipt(extract_templates(&archive, stage.path(), &tx, &mut build)?);
+            ensure!(!build.templates.is_symlink(), "Linked template directory left unchanged");
             if build.templates.try_exists()? {
                 let _ = tx.blocking_send(Progress::Stage("Comparing existing templates"));
-                ensure!(
-                    !build.templates.is_symlink()
-                        && verifier::tree(&build.templates)? == expected.installed,
-                    "Existing templates differ from the official archive. Directory left unchanged"
-                );
+                let actual = verifier::tree(&build.templates).with_context(|| {
+                    format!("Cannot compare {}. Check permissions", build.templates.display())
+                })?;
+                if actual != expected.installed {
+                    return Err(anyhow::anyhow!(
+                        "Templates differ from the official archive. Directory left unchanged. Move {} aside and press t to reinstall",
+                        build.templates.display()
+                    )).context(verifier::TemplateFailure);
+                }
                 build.template_receipt = Some(expected);
                 return build.write(&dir);
             }
@@ -277,6 +299,7 @@ pub async fn install(
                 id: id.clone(),
                 custom: false,
                 engine: receipt(verifier::tree(&engine)?),
+                template_files: None,
                 template_receipt: None,
             };
             build.write(stage.path())?;
@@ -327,7 +350,17 @@ mod tests {
         } else {
             filename.strip_suffix(".zip").unwrap()
         });
-        let tpl = archive("templates/version.txt");
+        let mut zip = ZipWriter::new(Cursor::new(Vec::new()));
+        for file in [
+            "version.txt",
+            "linux_debug.x86_64",
+            "linux_release.x86_64",
+            "macos.zip",
+        ] {
+            zip.start_file(format!("templates/{file}"), SimpleFileOptions::default())?;
+            zip.write_all(b"4.4.stable")?;
+        }
+        let tpl = zip.finish()?.into_inner();
         let digest = |b: &[u8]| hex::encode(Sha512::digest(b));
         let sums = format!(
             "{}  {filename}\n{} *{template}\n",
@@ -367,6 +400,44 @@ mod tests {
         assert!(build.binary.is_file());
         assert!(paths.templates.join("4.4.stable/version.txt").is_file());
         verifier::verify(&paths, &build, |_, _, _| {})?;
+        assert_eq!(TemplateStatus::inspect(&build), TemplateStatus::Installed);
+        let mac = build.templates.join("macos.zip");
+        fs::remove_file(&mac)?;
+        assert_eq!(TemplateStatus::inspect(&build), TemplateStatus::Incomplete);
+        fs::write(&mac, "modified")?;
+        assert_eq!(TemplateStatus::inspect(&build), TemplateStatus::Damaged);
+        let mut unmanaged = build.clone();
+        unmanaged.template_files = None;
+        unmanaged.template_receipt = None;
+        unmanaged.write(&paths.versions().join(id))?;
+        assert_eq!(
+            TemplateStatus::inspect(&unmanaged),
+            TemplateStatus::Unmanaged
+        );
+        let (tx, _rx) = tokio::sync::mpsc::channel(128);
+        let err = install(paths.clone(), id.into(), true, tx.clone())
+            .await
+            .unwrap_err();
+        assert!(format!("{err:#}").contains("aside"));
+        assert_eq!(fs::read_to_string(&mac)?, "modified");
+        assert!(paths.load(id)?.template_receipt.is_none());
+        fs::write(&mac, "4.4.stable")?;
+        install(paths.clone(), id.into(), true, tx.clone()).await?;
+        let adopted = paths.load(id)?;
+        assert!(adopted.template_receipt.is_some());
+        verifier::verify(&paths, &adopted, |_, _, _| {})?;
+        fs::write(&mac, "modified")?;
+        assert!(
+            install(paths.clone(), id.into(), true, tx.clone())
+                .await
+                .is_err()
+        );
+        assert_eq!(fs::read_to_string(&mac)?, "modified");
+        let backup = paths.templates.join("backup");
+        fs::rename(&build.templates, &backup)?;
+        install(paths.clone(), id.into(), true, tx).await?;
+        assert_eq!(fs::read_to_string(backup.join("macos.zip"))?, "modified");
+        verifier::verify(&paths, &paths.load(id)?, |_, _, _| {})?;
         fs::write(paths.downloads().join(filename), "corrupted")?;
         assert!(verifier::verify(&paths, &build, |_, _, _| {}).is_err());
         let keep = paths.downloads().join("unrelated.zip");

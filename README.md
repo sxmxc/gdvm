@@ -46,7 +46,7 @@ If you downloaded the Windows ZIP, extract the [latest Windows release](https://
 3. Press **/**, type a version such as `4.5`, and press **Enter** to search. Press **Enter** on an available build to review the archive size and free space, then **y** to install it.
 4. Once the installation finishes, press **Enter** again or click **Launch**. Press **t** to review the matching export template download and **y** to confirm.
 
-If the current folder or one of its parents contains `project.godot`, gdvm opens the nearest project in the editor. Otherwise, Godot opens its Project Manager. You can quit gdvm with **q** and keep working in Godot.
+If the current folder or one of its parents contains `project.godot`, gdvm opens the nearest project in the editor. Otherwise, Godot opens its Project Manager. You can quit gdvm with **q** and keep working in Godot. You can also launch another editor while the first starts. If an editor exits with an error, press **a** to see the executable path, exit status and any captured stderr. A running notification means the process was still running after three seconds. It does not guarantee the editor window opened.
 
 ![Available Releases filtered to .NET/Mono, with 4.5.1 ready to install and 4.5 missing its export templates](docs/screenshots/available.png)
 
@@ -66,7 +66,9 @@ Here the selected build is `4.5.1-stable-mono`. The `-mono` suffix identifies th
 | **?** | Show keyboard shortcuts. Press **Esc** to return. |
 | **a** | Open recent activity and errors. Scroll with **↑** and **↓**, then press **Esc** to return. |
 
-Installed and Available Releases keep separate searches and edition filters. If the release list fails to load, press **f** in **Available Releases** to try again.
+Installed and Available Releases keep separate searches and edition filters. Installed lists official versions oldest first, followed by custom IDs in alphabetical order. Available Releases shows the newest versions first. Standard comes before .NET for the same version.
+
+gdvm fetches the release history in the background when you browse a channel. Searches include older pages. If a refresh fails, gdvm shows cached results when available. An **Incomplete catalog** warning means some pages may be missing. Press **f** in **Available Releases** to retry and **a** for details.
 
 ## Pin a project to a Godot version
 
@@ -78,7 +80,11 @@ Select an installed editor and press **g** (**Default**) to make it the default 
 
 The nearest `.godot-version` takes precedence over your global default. You can still launch another editor without changing the pin. Press **u** and confirm to remove this folder's pin and use the parent folder's pin or the global default again. For an inherited pin, open gdvm in the source directory shown in the header to remove it.
 
-If the header marks a project pin **MISSING**, launching the labeled fallback leaves the pin unchanged. For a missing custom build, **r** opens registration with its ID filled in.
+If the header marks a project pin **MISSING**, launching the labeled fallback leaves the pin and global default unchanged.
+
+- Press **k** to check the exact pinned release on GitHub, regardless of the selected channel. When a matching editor is available for your platform and edition, **k** opens its download confirmation. Review the destination and press **y** to install.
+- If the check fails or the release lacks a matching download, press **k** to retry. Press **a** for error details.
+- For a custom build, press **r** to register the local executable with the pinned ID filled in. This also works for custom IDs that look like official versions.
 
 Commit `.godot-version` to share the pin with your team. Each developer needs to install that build locally.
 
@@ -86,12 +92,24 @@ Commit `.godot-version` to share the pin with your team. Each developer needs to
 
 | On the Installed tab | What happens |
 | --- | --- |
+| **f** · Refresh | Rescan the library after restoring a manifest, editor or template directory. |
+| **t** · Export templates | Review a download to install missing templates or compare existing files with an official archive. |
 | **r** · Register custom | Add an editor you already have on disk. |
 | **v** · Verify | Check installed files and any remaining download archives against the SHA-512 hashes recorded at installation or registration. This works offline. |
 | **c** · Clear cache | Review and confirm deletion of downloaded Godot ZIP and TPZ archives. Installed editors and templates stay in place. |
 | **d** · Remove | Confirm removal of a managed editor or unregister a custom build. Custom files, templates, downloads, and project pins stay in place. Removing the default also clears the global selection. |
 
 Before extracting an official download, gdvm checks it against the release's `SHA512-SUMS.txt`. It checks cached archives again before reuse. For custom builds, verification tells you whether the files have changed since registration.
+
+### Investigate an unavailable editor
+
+Select a row marked **Bad manifest**, **Missing editor** or **Unavailable**. Press **P** for the path and error. Restore the original manifest or executable, check permissions, then press **f** in Installed. Other editors remain usable. gdvm blocks launching or selecting an unusable editor as a default or pin. Removal requires a readable, matching registration or evidence of a managed installation.
+
+### Check or recover export templates
+
+The inspector shows template status for installed editors in both views. On narrow screens, **T** in the status column refers to templates. **Installed** means the directory passed lightweight checks. Use **v** for a full SHA-512 check. **Unmanaged** means gdvm has no verification record for existing files.
+
+Press **t** on an official editor and review the confirmation. gdvm installs templates if the destination is missing. If the directory exists, gdvm compares its contents with the verified official archive and records a match without replacing your files. If files differ, use **P** to check the location, move the directory aside yourself, then press **f** and **t** in Installed to reinstall. Keep your backup until you have checked the result. Custom builds keep their local template paths and verification baselines.
 
 ### Register a custom build
 

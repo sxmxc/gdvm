@@ -9,6 +9,28 @@ Install Rust and [just](https://just.systems). From the repository root, run `ju
 | `just test` | Run the Rust tests |
 | `just install-local` | Install gdvm with Cargo |
 
+## Validate a change
+
+Run the following checks from the repository root.
+
+```sh
+cargo fmt --all -- --check
+cargo check --all-targets
+cargo clippy --all-targets --all-features -- -D warnings
+cargo test --all-targets --all-features
+cargo build --release
+```
+
+The Rust tests use temporary libraries, local archives, Ratatui's test backend and a loopback HTTP server. The catalog and pin tests require permission to bind to `127.0.0.1` and run without a GitHub account or live API. On Unix, run `python3 tests/launch_smoke.py target/release/gdvm` with Python 3.11 or later to exercise the terminal, editor startup and continued stderr output after gdvm exits. The smoke test creates its own home directory and project.
+
+### Reliability checks
+
+- Installed and Available Releases share the comparator in `src/core/version.rs`. Tag syntax determines ordering. A matching platform and edition asset establishes download availability.
+- The library scan keeps invalid registrations separate from usable builds. Refresh jobs inspect metadata in the background. Keep filesystem scans and integrity checks out of drawing and selection handlers.
+- Release catalogs follow GitHub's next-page links. Only complete results replace the cache. Legacy arrays with 100 entries trigger a refresh and remain available offline with an incomplete warning. RC and Beta share the same source cache.
+- Newly installed or adopted templates record optional relative file sizes alongside the existing receipt. Older manifests still load. Refresh checks version metadata and desktop template structure. Explicit verification checks hashes and archive comparison can establish a new receipt.
+- TUI launches use a separate process group on Unix and keep a bounded stderr tail. When gdvm quits with an editor running, a background reader drains stderr until the pipe closes. The optional `godot` command bypasses this monitoring.
+
 ## Prepare a release
 
 The version and release recipes require Git and Python 3.11 or later. Use cargo-dist 0.34.0 for `just dist-plan` and `dist generate --check`.

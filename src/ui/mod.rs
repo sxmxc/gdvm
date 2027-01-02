@@ -357,7 +357,17 @@ fn header(f: &mut Frame, app: &App, area: Rect) {
     let global = app
         .global
         .as_ref()
-        .map(|id| format!("Global: {}", middle(id, area.width as usize / 3)))
+        .map(|id| {
+            format!(
+                "Global: {}{}",
+                middle(id, area.width as usize / 3),
+                if app.entry(id).is_none_or(|e| e.problem.is_some()) {
+                    " (unavailable)"
+                } else {
+                    ""
+                }
+            )
+        })
         .unwrap_or_default();
     let [title, default] = Layout::horizontal([Min(0), Length(global.len() as u16)]).areas(top);
     let cwd = middle(
@@ -398,12 +408,8 @@ fn header(f: &mut Frame, app: &App, area: Rect) {
             ]),
             project,
         );
-        if missing {
-            let recovery = if app.missing_custom() {
-                "Missing editor · [r] Register again in Installed"
-            } else {
-                "Matching build in Available Releases · select it to install"
-            };
+        if missing && (app.broken_pin() || app.page == Page::Settings || app.log_offset.is_some()) {
+            let recovery = app.pin_message();
             f.render_widget(Paragraph::new(recovery).fg(ui.controls.warning), warning);
         }
     }
@@ -537,7 +543,42 @@ fn browser(ctx: &mut Surface<'_>, app: &App, area: Rect, ids: &[&str]) {
 
 fn inspector(ctx: &mut Surface<'_>, app: &App, id: &str, area: Rect) {
     let ui = Theme::new(app.theme());
-    let build = app.builds.iter().find(|b| b.id == id);
+    let entry = app.entry(id);
+    let build = entry.and_then(|e| e.build.as_ref());
+    if let Some(problem) = entry.and_then(|e| e.problem.as_ref()) {
+        let [details, paths, refresh, remove] =
+            Layout::vertical([Min(0), Length(1), Length(1), Length(1)]).areas(area);
+        ctx.paint_widget(
+            Paragraph::new(format!("{id}\n{}\n{}", problem.label, problem.detail))
+                .fg(ui.controls.destructive)
+                .wrap(Wrap { trim: false }),
+            details,
+        );
+        action(ctx, 'P', "[P] Full paths", paths, false);
+        if app.page == Page::Installed {
+            action(
+                ctx,
+                'f',
+                "[f] Refresh library",
+                refresh,
+                app.progress.is_some(),
+            );
+        }
+        if let Some(b) = build {
+            action(
+                ctx,
+                'd',
+                if b.custom {
+                    "[d] Unregister"
+                } else {
+                    "[d] Delete"
+                },
+                remove,
+                app.progress.is_some(),
+            );
+        }
+        return;
+    }
     let sha = app
         .checks
         .get(id)
@@ -553,8 +594,17 @@ fn inspector(ctx: &mut Surface<'_>, app: &App, id: &str, area: Rect) {
     let templates = build
         .map(|b| b.templates.clone())
         .unwrap_or_else(|| app.paths.folder(id));
-    let installed = app.template_ids.contains(id);
-    let export = if installed { "Installed" } else { "Missing" };
+    let status = app.templates(id);
+    let installed = matches!(
+        status,
+        crate::core::templates::TemplateStatus::Installed
+            | crate::core::templates::TemplateStatus::Custom
+    );
+    let export = if build.is_some() {
+        status.label()
+    } else {
+        "Not checked"
+    };
     let width = area.width as usize;
     let mut meta = vec![
         Line::from(middle(id, width).fg(ui.controls.primary).bold()),
@@ -578,7 +628,7 @@ fn inspector(ctx: &mut Surface<'_>, app: &App, id: &str, area: Rect) {
     let busy = app.progress.is_some();
     let stage = app.stage(id);
     let fallback = build.is_some() && app.missing_pin();
-    let show_templates = build.is_some_and(|b| !b.custom) && !installed;
+    let show_templates = build.is_some_and(|b| !b.custom);
     let extra = if stage.is_some() || build.is_none() {
         0
     } else {
@@ -660,7 +710,17 @@ fn inspector(ctx: &mut Surface<'_>, app: &App, id: &str, area: Rect) {
             Layout::vertical([Length(u16::from(show_templates)), Length(1), Length(1)])
                 .areas(others);
         if show_templates {
-            action(ctx, 't', "[t] Get export templates", download, busy);
+            action(
+                ctx,
+                't',
+                if status == crate::core::templates::TemplateStatus::Missing {
+                    "[t] Get export templates"
+                } else {
+                    "[t] Compare templates"
+                },
+                download,
+                busy,
+            );
         }
         let [default, pin] = Layout::horizontal([Fill(1); 2]).areas(select);
         let [verify, remove] = Layout::horizontal([Fill(1); 2]).areas(manage);
@@ -741,7 +801,9 @@ fn status(f: &mut Frame, app: &App, area: Rect, banner_area: Rect) {
     let ui = Theme::new(app.theme());
     if app.page == Page::Available && app.catalog_failed && app.log_offset.is_none() {
         let mut banner = "Couldn't load releases · [f] Retry · [a] Activity details".to_owned();
-        if let Some(timestamp) = app.catalog_time {
+        if app.catalog_incomplete {
+            banner = "Incomplete catalog · [f] Retry · [a] Activity details".into();
+        } else if let Some(timestamp) = app.catalog_time {
             let seconds = timestamp.elapsed().unwrap_or_default().as_secs();
             let age = match seconds {
                 0..60 => format!("{seconds}s"),
@@ -837,6 +899,39 @@ pub fn render(
     }
     status(f, app, notice, banner);
     runtime.render(f, area, app, &ui.controls, |ctx| {
+        if app.missing_pin()
+            && !app.broken_pin()
+            && app.page != Page::Settings
+            && app.log_offset.is_none()
+        {
+            let hint = Layout::vertical([Min(0), Length(1)]).areas::<2>(head)[1];
+            let mut remaining = hint;
+            for (index, &(key, title)) in app.pin_hint().iter().enumerate() {
+                if index > 0 {
+                    let [separator, rest] =
+                        Layout::horizontal([Length(3), Min(0)]).areas(remaining);
+                    ctx.paint_widget(" · ".fg(ui.controls.warning), separator);
+                    remaining = rest;
+                }
+                let [label, rest] =
+                    Layout::horizontal([Length(Span::raw(title).width() as u16), Min(0)])
+                        .areas(remaining);
+                remaining = rest;
+                if let Some(key) = key {
+                    ctx.component(
+                        format!("pin-{key}"),
+                        Button::new(title)
+                            .ghost()
+                            .style(move |_| ui.button(key))
+                            .disabled(app.progress.is_some())
+                            .on_press(move || Msg::Action(key)),
+                        label,
+                    );
+                } else {
+                    ctx.paint_widget(title.fg(ui.controls.warning), label);
+                }
+            }
+        }
         ctx.component(
             "tabs",
             Tabs::new(tabs.clone())

@@ -1,8 +1,12 @@
 pub mod command;
 pub mod github;
 pub mod installer;
+pub mod launch;
+pub mod library;
 pub mod paths;
+pub mod templates;
 pub mod verifier;
+pub mod version;
 
 use anyhow::{Context, Result, ensure};
 use paths::{Paths, save, validate};
@@ -19,6 +23,8 @@ pub struct Build {
     pub templates: PathBuf,
     pub custom: bool,
     pub engine: Receipt,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub template_files: Option<std::collections::BTreeMap<String, u64>>,
     pub template_receipt: Option<Receipt>,
 }
 #[derive(Clone, Serialize, Deserialize)]
@@ -28,11 +34,6 @@ pub struct Receipt {
     pub installed: String,
 }
 impl Build {
-    pub fn has_templates(&self) -> bool {
-        self.templates
-            .read_dir()
-            .is_ok_and(|mut d| d.next().is_some())
-    }
     pub fn write(&self, dir: &Path) -> Result<()> {
         save(&dir.join("manifest.json"), serde_json::to_vec_pretty(self)?)
     }
@@ -52,35 +53,6 @@ impl std::fmt::Display for RegistrationField {
 }
 
 impl Paths {
-    pub fn load(&self, id: &str) -> Result<Build> {
-        validate(id)?;
-        let id = self.resolve_id(id);
-        let file = self.versions().join(&id).join("manifest.json");
-        let mut build: Build = serde_json::from_slice(
-            &fs::read(&file)
-                .with_context(|| format!("No installation for {id} at {}", file.display()))?,
-        )?;
-        ensure!(build.id == id, "Manifest ID mismatch");
-        if !build.custom && build.template_receipt.is_none() {
-            build.templates = self.folder(&id);
-        }
-        Ok(build)
-    }
-    pub fn list(&self) -> Result<Vec<Build>> {
-        let mut builds = Vec::new();
-        if self.versions().exists() {
-            for entry in fs::read_dir(self.versions())? {
-                let path = entry?.path();
-                if path.join("manifest.json").is_file()
-                    && !path.file_name().unwrap().to_string_lossy().starts_with('.')
-                {
-                    builds.push(self.load(&path.file_name().unwrap().to_string_lossy())?);
-                }
-            }
-        }
-        builds.sort_by(|a, b| a.id.cmp(&b.id));
-        Ok(builds)
-    }
     pub fn register(&self, id: &str, binary: &Path, templates: Option<&Path>) -> Result<()> {
         validate(id)?;
         let binary = binary.canonicalize().context(RegistrationField::Binary)?;
@@ -111,6 +83,7 @@ impl Paths {
             binary,
             custom: true,
             templates: templates.unwrap_or_else(|| self.folder(id)),
+            template_files: None,
             template_receipt,
         };
         fs::create_dir_all(self.versions())?;
@@ -124,38 +97,11 @@ impl Paths {
         fs::rename(stage, dest)?;
         Ok(())
     }
-    pub fn launch(&self, id: &str) -> Result<std::process::Child> {
-        use std::process::{Command, Stdio};
-        let build = self.load(id)?;
-        ensure!(
-            build
-                .binary
-                .canonicalize()
-                .context("Missing editor executable")?
-                != std::env::current_exe()?.canonicalize()?,
-            "Cannot launch gdvm as an editor"
-        );
-        let mut command = Command::new(&build.binary);
-        if let Some(project) = self
-            .cwd
-            .ancestors()
-            .find(|dir| dir.join("project.godot").is_file())
-        {
-            command.current_dir(project).arg("--editor");
-        } else {
-            command.current_dir(&self.cwd).arg("--project-manager");
-        }
-        command
-            .stdin(Stdio::null())
-            .stdout(Stdio::null())
-            .stderr(Stdio::null())
-            .spawn()
-            .with_context(|| format!("Could not start {}", build.binary.display()))
-    }
-
     pub fn select(&self, id: &str, local: bool) -> Result<()> {
         let build = self.load(id)?;
-        ensure!(build.binary.is_file(), "Missing executable");
+        build
+            .check_binary()
+            .with_context(|| format!("Cannot select {}", build.binary.display()))?;
         if local {
             save(&self.cwd.join(".godot-version"), format!("{}\n", build.id))
         } else {
@@ -163,20 +109,37 @@ impl Paths {
         }
     }
     pub fn remove(&self, id: &str) -> Result<()> {
-        let build = self.load(id)?;
-        let dir = self.versions().join(&build.id);
-        ensure!(!dir.is_symlink(), "Refusing to delete a linked version");
-        if self
-            .global()?
-            .is_some_and(|raw| self.resolve_id(&raw) == build.id)
-        {
-            self.set_global(None)?
+        let build = self.manifest(id)?;
+        let dir = self.versions().join(id);
+        if !build.custom {
+            ensure!(
+                version::Version::parse(id).is_some()
+                    && build.engine.archive.as_deref()
+                        == Some(github::filename(id, false)?.as_str()),
+                "Cannot establish managed ownership of {id}"
+            );
         }
-        if build.custom {
-            fs::remove_file(dir.join("manifest.json"))?;
-            fs::remove_dir(dir)?;
-        } else {
-            fs::remove_dir_all(dir)?;
+        for item in fs::read_dir(&dir)? {
+            let item = item?;
+            ensure!(
+                item.file_name() == "manifest.json"
+                    || (!build.custom
+                        && item.file_name() == "engine"
+                        && item.file_type()?.is_dir()),
+                "Unexpected files in {}. Move them aside before removing this editor",
+                dir.display()
+            );
+        }
+        let clear = self
+            .global()?
+            .is_some_and(|raw| self.resolve_id(&raw) == id);
+        if !build.custom && dir.join("engine").try_exists()? {
+            fs::remove_dir_all(dir.join("engine"))?;
+        }
+        fs::remove_file(dir.join("manifest.json"))?;
+        fs::remove_dir(dir)?;
+        if clear {
+            self.set_global(None)?;
         }
         Ok(())
     }
